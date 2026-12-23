@@ -14,8 +14,9 @@ permissions:
 
 jobs:
   test:
-    # Private repository: the owner's Mac only, never a paid GitHub runner.
-    runs-on: [self-hosted, studio]
+    # Public repository: a pull request (maybe from a fork) runs on a free GitHub runner, never on
+    # the owner's Mac. Pushes to main run on the owner's Mac.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || fromJSON('["self-hosted","studio"]') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -23,6 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Check free disk space
+        if: runner.environment == 'self-hosted'
         run: |
           : "${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR in the runner .env}"
           mkdir -p "$CARGO_TARGET_DIR"
@@ -38,7 +40,7 @@ jobs:
           cargo test --workspace
 
       - name: Prune incremental cache
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         run: |
           [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ] || exit 0
           size_kb=$(du -sk "$CARGO_TARGET_DIR" | cut -f1)
