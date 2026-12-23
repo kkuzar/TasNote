@@ -6353,6 +6353,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "tas-buffer",
  "tas-doc",
  "tas-index",
  "tas-sync",

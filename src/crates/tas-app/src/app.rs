@@ -3,16 +3,20 @@
 //! All workspace calls that may touch the disk or the index run through [`TasApp::bg`] on the
 //! background executor; the main thread only applies the results.
 
+use crate::command_bar::{CommandBar, CommandBarEvent, Item};
 use crate::details::{self, Details, DetailsView};
 use crate::editor::{ModeChip, StackEntry};
 use crate::page::{self, PromptStrip};
-use crate::palette::{Item, Palette, PaletteEvent, PaletteMode};
+use crate::peek::{self, Peek};
 use crate::save::{self, Leave};
 use crate::shelf::{self, Shelf, ShelfView};
 use crate::space::{SpaceKind, Store};
 use crate::stack::Stack;
 use crate::status_bar::{self, Level, NoticeLog, SyncState, TaskMeter};
-use crate::{bookmarks, preview, settings, sync_ui, title_strip, *};
+use crate::{
+    CommandBar as OpenCommandBar, big_page, bookmarks, byte_view, preview, settings, sync_ui,
+    title_strip, *,
+};
 use futures::channel::oneshot;
 use gpui::{
     Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
@@ -29,7 +33,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tas_doc::Document;
-use tas_workspace::{Event, IndexState, Mode, TreeEntry, Workspace};
+use tas_workspace::{DirEntry, Event, IndexState, Mode, Workspace};
 
 /// The workspace, shared with background tasks. Queries lock it for a few milliseconds.
 pub type Ws = Arc<Mutex<Workspace>>;
@@ -139,8 +143,13 @@ pub struct TasApp {
     pub doc_tasks: Vec<(bool, String, u32)>,
     pub shelf: Shelf,
     pub details: Details,
-    palette: Entity<Palette>,
-    palette_open: bool,
+    command_bar: Entity<CommandBar>,
+    command_bar_open: bool,
+    /// The one Peek.
+    pub peek: Option<Peek>,
+    pub peek_focus: FocusHandle,
+    /// The menu of the IndexState in the Status bar.
+    pub index_menu: bool,
     pub notices: NoticeLog,
     pub log_open: bool,
     pub prompt: Option<PromptStrip>,
@@ -159,10 +168,10 @@ impl TasApp {
         let state = AppState::path()
             .map(|p| AppState::load_from(&p))
             .unwrap_or_default();
-        let palette = cx.new(|cx| Palette::new(window, cx));
+        let command_bar = cx.new(|cx| CommandBar::new(window, cx));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let subscriptions = vec![
-            cx.subscribe_in(&palette, window, Self::on_palette_event),
+            cx.subscribe_in(&command_bar, window, Self::on_command_bar_event),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => this.run_search(window, cx),
                 InputEvent::PressEnter { .. } => {
@@ -197,8 +206,11 @@ impl TasApp {
             doc_tasks: Vec::new(),
             shelf: Shelf::new(search),
             details: Details::default(),
-            palette,
-            palette_open: false,
+            command_bar,
+            command_bar_open: false,
+            peek: None,
+            peek_focus: cx.focus_handle(),
+            index_menu: false,
             notices: NoticeLog::default(),
             log_open: false,
             prompt: None,
@@ -278,7 +290,7 @@ impl TasApp {
     }
 
     /// Like [`Self::bg`], for reading a document of any Space.
-    fn read_bg(
+    pub fn read_bg(
         &self,
         rel: String,
         window: &Window,
@@ -354,6 +366,8 @@ impl TasApp {
     pub fn lock_chip(&self) -> Option<&'static str> {
         if self.locked() {
             Some("Locked (changed on disk)")
+        } else if self.active_entry()?.read_only {
+            Some("Opened read-only")
         } else if self.active_entry()?.mode == ModeChip::Live {
             Some("Read-only")
         } else {
@@ -386,6 +400,9 @@ impl TasApp {
         self.details.reset();
         self.details.word = None;
         self.details.references.clear();
+        self.details.heading = None;
+        self.peek = None;
+        self.index_menu = false;
         self.prompt = None;
         self.meters.clear();
         self.sync_state = SyncState::Off;
@@ -447,7 +464,12 @@ impl TasApp {
         );
         let ws = Arc::new(Mutex::new(ws));
         self.ws = Some(ws.clone());
-        self.store = Some(Store::Workspace(ws.clone()));
+        if self.command_bar_open {
+            let ws = ws.clone();
+            self.command_bar
+                .update(cx, |bar, cx| bar.set_workspace(ws, window, cx));
+        }
+        self.store = Some(Store::Workspace(ws));
         window.set_window_title(&format!("{} — TasNote", folder_name(&root)));
         self.root = Some(root.clone());
         let bookmark = bookmarks::create(&root);
@@ -458,7 +480,6 @@ impl TasApp {
         self.state.last_folder = Some(root.clone());
         self.state.remember(root, bookmark);
         self.state.save_in_background(cx);
-        self.palette.update(cx, |p, _| p.set_workspace(ws));
         self.refresh_tree(window, cx);
         self.refresh_panels(window, cx);
         sync_ui::refresh_sync(self, window, cx);
@@ -472,10 +493,18 @@ impl TasApp {
         let store = Store::File(dir.to_path_buf());
         let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
         cx.spawn_in(window, async move |this, cx| {
-            let text = {
-                let (store, name) = (store.clone(), name.clone());
+            let (binary, big, text) = {
+                let (store, name, file) = (store.clone(), name.clone(), file.clone());
                 cx.background_executor()
-                    .spawn(async move { store.read(&name) })
+                    .spawn(async move {
+                        if let Some(buf) = byte_view::open_if_binary(&file) {
+                            return (Some(buf), None, Ok(String::new()));
+                        }
+                        match big_page::open_if_big(&file) {
+                            Some(buf) => (None, Some(buf), Ok(String::new())),
+                            None => (None, None, store.read(&name)),
+                        }
+                    })
                     .await
             };
             this.update_in(cx, |this, window, cx| match text {
@@ -487,9 +516,15 @@ impl TasApp {
                     window.set_window_title(&format!("{name} — TasNote"));
                     this.state.remember(file.clone(), bookmarks::create(&file));
                     this.state.save_in_background(cx);
-                    let entry = StackEntry::new(name.clone(), &text, window, cx);
-                    this.entries.push(entry);
-                    this.activate(0, window, cx);
+                    match (binary, big) {
+                        (Some(buf), _) => this.add_binary(name.clone(), buf, window, cx),
+                        (_, Some(buf)) => this.add_big(name.clone(), buf, None, window, cx),
+                        _ => {
+                            let entry = StackEntry::new(name.clone(), &text, window, cx);
+                            this.entries.push(entry);
+                            this.activate(0, window, cx);
+                        }
+                    }
                     this.refresh_tree(window, cx);
                 }
                 Err(err) => {
@@ -645,36 +680,38 @@ impl TasApp {
 
     pub fn refresh_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.space == SpaceKind::File {
-            self.shelf.tree = self
+            let files = self
                 .entries
                 .iter()
-                .map(|e| TreeEntry {
+                .map(|e| DirEntry {
                     path: e.path.clone(),
                     name: e.name().to_owned(),
-                    depth: 0,
                     is_dir: false,
+                    has_children: false,
                 })
                 .collect();
+            self.shelf.set_dirs([(String::new(), files)].into());
             cx.notify();
             return;
         }
         let expanded = self.shelf.expanded.clone();
-        self.bg(
+        self.shelf.tree_task = self.bg(
             window,
             cx,
-            move |ws| ws.tree(&expanded),
-            |this, tree, _, cx| {
-                this.shelf.tree = tree;
+            move |ws| shelf::load_dirs(ws, &expanded),
+            |this, dirs, _, cx| {
+                this.shelf.set_dirs(dirs);
                 cx.notify();
             },
-        )
-        .detach();
+        );
     }
 
     pub fn toggle_folder(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.shelf.expanded.remove(path) {
             self.shelf.expanded.insert(path.to_owned());
         }
+        self.shelf.rebuild();
+        cx.notify();
         self.refresh_tree(window, cx);
     }
 
@@ -686,22 +723,8 @@ impl TasApp {
         self.shelf.expand_to(path, is_dir);
         // The click on the Path must not keep the keys.
         self.focus_page(window, cx);
-        if self.space == SpaceKind::File {
-            cx.notify();
-            return;
-        }
-        let expanded = self.shelf.expanded.clone();
-        self.bg(
-            window,
-            cx,
-            move |ws| ws.tree(&expanded),
-            |this, tree, _, cx| {
-                this.shelf.tree = tree;
-                this.shelf.scroll_to_revealed();
-                cx.notify();
-            },
-        )
-        .detach();
+        self.shelf.scroll_pending = true;
+        self.refresh_tree(window, cx);
         cx.notify();
     }
 
@@ -890,7 +913,33 @@ impl TasApp {
             self.go_to_line(line, window, cx);
             return;
         }
-        let path = path.to_owned();
+        self.open_binary_or(
+            path.to_owned(),
+            window,
+            cx,
+            move |this, path, window, cx| this.open_text_file(path, line, window, cx),
+        );
+    }
+
+    fn open_text_file(
+        &mut self,
+        path: String,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_big_or(path, line, window, cx, move |this, path, window, cx| {
+            this.read_text_file(path, line, window, cx)
+        });
+    }
+
+    fn read_text_file(
+        &mut self,
+        path: String,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.read_bg(path.clone(), window, cx, move |this, text, window, cx| {
             match text {
                 Ok(text) => {
@@ -918,9 +967,11 @@ impl TasApp {
 
     fn show(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(ix);
+        self.peek = None;
         self.doc = None;
         self.doc_tasks.clear();
         self.details.reset();
+        self.sync_details_view();
         self.focus_page(window, cx);
         self.schedule_preview(Duration::ZERO, window, cx);
         self.refresh_panels(window, cx);
@@ -936,9 +987,9 @@ impl TasApp {
     }
 
     /// The Page takes the keys; without an editor on screen, the window does.
-    fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_entry() {
-            Some(entry) if entry.mode == ModeChip::Text => entry.page.focus(window, cx),
+            Some(entry) if entry.mode != ModeChip::Live => entry.page.focus(window, cx),
             _ => self.focus.focus(window, cx),
         }
     }
@@ -947,7 +998,9 @@ impl TasApp {
         let Some((line, ix)) = line.zip(self.active) else {
             return;
         };
-        if let Some(entry) = self.entries.get_mut(ix) {
+        if let Some(entry) = self.entries.get_mut(ix)
+            && entry.mode != ModeChip::Bytes
+        {
             entry.mode = ModeChip::Text;
             entry.page.go_to_line(line, window, cx);
             cx.notify();
@@ -962,6 +1015,8 @@ impl TasApp {
             return;
         }
         entry.mode = match entry.mode {
+            // Leave the Byte view first (⇧⌘B).
+            ModeChip::Bytes => return,
             ModeChip::Text => ModeChip::Live,
             ModeChip::Live => ModeChip::Text,
         };
@@ -1041,8 +1096,12 @@ impl TasApp {
     }
 
     /// Reloads a clean document; a dirty one gets a PromptStrip.
-    fn disk_changed(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.entry_index(path).is_none() {
+    pub fn disk_changed(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A big-file Page watches its own file.
+        if self.entry_index(path).is_none()
+            || self.big_page(path).is_some()
+            || self.bytes_disk_changed(path, cx)
+        {
             return;
         }
         let path = path.to_owned();
@@ -1130,6 +1189,7 @@ impl TasApp {
             Some(next) => self.activate(next, window, cx),
             None => {
                 self.active = None;
+                self.peek = None;
                 self.doc = None;
                 self.details.reset();
                 self.focus.focus(window, cx);
@@ -1198,12 +1258,12 @@ impl TasApp {
 
     // Command bar, Stack list and code navigation.
 
-    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ws.is_none() {
-            return;
-        }
-        self.palette_open = true;
-        self.palette.update(cx, |p, cx| p.open(mode, window, cx));
+    fn open_command_bar(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.peek = None;
+        self.command_bar_open = true;
+        let ws = self.ws.clone();
+        self.command_bar
+            .update(cx, |bar, cx| bar.open(ws, prefix, window, cx));
         cx.notify();
     }
 
@@ -1225,13 +1285,14 @@ impl TasApp {
         if items.is_empty() {
             return;
         }
-        self.palette_open = true;
-        self.palette
-            .update(cx, |p, cx| p.open_stack(items, window, cx));
+        self.peek = None;
+        self.command_bar_open = true;
+        self.command_bar
+            .update(cx, |bar, cx| bar.open_stack(items, window, cx));
         cx.notify();
     }
 
-    /// F12: the definitions of the word at the caret.
+    /// F12: jumps to the definition of the word at the caret; lists them when none ranks first.
     fn go_to_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.active_entry() else {
             return;
@@ -1239,8 +1300,36 @@ impl TasApp {
         let Some(word) = entry.page.word_at_caret(cx) else {
             return;
         };
-        let mode = PaletteMode::Definitions(word, entry.path.clone());
-        self.open_palette(mode, window, cx);
+        let from = entry.path.clone();
+        self.bg(
+            window,
+            cx,
+            move |ws| (ws.definitions(&word, Some(&from)), word, from),
+            |this, (hits, word, from), window, cx| {
+                let best = match hits.as_slice() {
+                    [] => {
+                        this.notify(Level::Info, format!("No definition of {word}"), cx);
+                        return;
+                    }
+                    [only] => Some(only),
+                    [first, second, ..] => {
+                        (first.location.confidence > second.location.confidence).then_some(first)
+                    }
+                };
+                if let Some(best) = best {
+                    let (path, line) = (best.location.path.clone(), best.location.line);
+                    this.open_file(&path, Some(line), window, cx);
+                } else if let Some(ws) = this.ws.clone() {
+                    this.peek = None;
+                    this.command_bar_open = true;
+                    this.command_bar.update(cx, |bar, cx| {
+                        bar.open_definitions(ws, word, from, hits, window, cx)
+                    });
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
     }
 
     /// ⇧F12: the usages of the word at the caret, in Details › References.
@@ -1249,24 +1338,78 @@ impl TasApp {
             return;
         };
         self.details.word = Some(word);
+        self.details.heading = None;
         self.details.references.clear();
         self.details.open = true;
         self.set_details_view(DetailsView::References, window, cx);
     }
 
-    fn on_palette_event(
+    fn on_command_bar_event(
         &mut self,
-        _: &Entity<Palette>,
-        event: &PaletteEvent,
+        _: &Entity<CommandBar>,
+        event: &CommandBarEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.palette_open = false;
+        self.command_bar_open = false;
+        self.focus_page(window, cx);
         match event {
-            PaletteEvent::Open { path, line } => self.open_file(path, *line, window, cx),
-            PaletteEvent::Dismiss => self.focus_page(window, cx),
+            CommandBarEvent::Open { path, line } => self.open_file(path, *line, window, cx),
+            CommandBarEvent::Peek { name, path, line } => {
+                self.peek_definition(name.clone(), path.clone(), *line, window, cx)
+            }
+            CommandBarEvent::References { heading, locations } => {
+                // No word: the panel keeps this list instead of asking for usages again.
+                self.details.word = None;
+                self.details.heading = Some(heading.clone());
+                self.details.references.clone_from(locations);
+                self.details.open = true;
+                self.set_details_view(DetailsView::References, window, cx);
+            }
+            &CommandBarEvent::Goto { line, column } => {
+                if let Some(entry) = self.active.and_then(|ix| self.entries.get_mut(ix)) {
+                    if entry.mode == ModeChip::Live {
+                        entry.mode = ModeChip::Text;
+                        entry.page.focus(window, cx);
+                    }
+                    entry.page.go_to(line, column, window, cx);
+                }
+            }
+            &CommandBarEvent::Offset(offset) => {
+                if let Some(entry) = self.active.and_then(|ix| self.entries.get_mut(ix)) {
+                    if entry.mode == ModeChip::Live {
+                        entry.mode = ModeChip::Text;
+                        entry.page.focus(window, cx);
+                    }
+                    entry.page.goto_offset(offset, window, cx);
+                }
+            }
+            CommandBarEvent::Tag(tag) => self.search_for(format!("#{tag}"), window, cx),
+            CommandBarEvent::Command(action) => {
+                window.dispatch_action(action.boxed_clone(), cx);
+            }
+            CommandBarEvent::Dismiss => {}
         }
         cx.notify();
+    }
+
+    // IndexState.
+
+    pub fn pause_indexing(&mut self, pause: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.bg(
+            window,
+            cx,
+            move |ws| {
+                if pause {
+                    ws.pause_indexing();
+                } else {
+                    ws.resume_indexing();
+                }
+                ws.index_state()
+            },
+            |this, state, _, cx| this.set_index_state(state, cx),
+        )
+        .detach();
     }
 
     /// Stores the bookmark of a sync folder that the user picked.
@@ -1382,15 +1525,18 @@ impl TasApp {
         .detach();
     }
 
-    /// Esc: the NoticeLog, then the PromptStrip (its last button cancels), then the task of
-    /// the TaskMeter.
+    /// Esc: the NoticeLog or index menu, Peek, then the PromptStrip (its last button cancels),
+    /// then a task of the TaskMeter that the user started: indexing goes on.
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.log_open {
+        if self.log_open || self.index_menu {
             self.log_open = false;
+            self.index_menu = false;
             cx.notify();
+        } else if self.peek.is_some() {
+            self.close_peek(window, cx);
         } else if let Some(last) = self.prompt.as_ref().map(|p| p.buttons.len() - 1) {
             self.answer(last, window, cx);
-        } else if let Some(cancel) = self.meters.iter().find_map(|m| m.cancel.clone()) {
+        } else if let Some(cancel) = status_bar::escape_cancel(&self.meters) {
             cancel(self, window, cx);
         } else {
             cx.propagate();
@@ -1412,6 +1558,10 @@ impl Render for TasApp {
         let title_strip = title_strip::render(self, cx);
         let status_bar = status_bar::render(self, cx);
         let log = self.log_open.then(|| status_bar::render_log(self, cx));
+        let index_menu = self
+            .index_menu
+            .then(|| status_bar::render_index_menu(self, cx));
+        let peek = peek::render(self, window, cx);
         let theme = cx.theme();
         v_flex()
             .id("tasnote")
@@ -1434,12 +1584,13 @@ impl Render for TasApp {
             .on_action(
                 cx.listener(|this, _: &CloseDocument, window, cx| this.close_active(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &CommandBar, window, cx| {
-                this.open_palette(PaletteMode::QuickOpen, window, cx)
+            .on_action(cx.listener(|this, _: &OpenCommandBar, window, cx| {
+                this.open_command_bar("", window, cx)
             }))
             .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| {
-                this.open_palette(PaletteMode::Symbols, window, cx)
+                this.open_command_bar("@", window, cx)
             }))
+            .on_action(cx.listener(|this, _: &PeekUsages, window, cx| this.peek_usages(window, cx)))
             .on_action(cx.listener(|this, _: &SearchText, window, cx| {
                 if this.ws.is_some() {
                     this.shelf.open = true;
@@ -1460,6 +1611,9 @@ impl Render for TasApp {
             )
             .on_action(cx.listener(|this, _: &FindUsages, window, cx| this.find_usages(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleLive, window, cx| this.toggle_live(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleBytes, window, cx| this.toggle_bytes(window, cx)),
+            )
             .on_action(cx.listener(Self::on_toggle_shelf))
             .on_action(cx.listener(Self::on_toggle_details))
             .on_action(cx.listener(Self::on_dismiss))
@@ -1490,9 +1644,11 @@ impl Render for TasApp {
                     .children(details),
             )
             .child(status_bar)
+            .children(peek)
             .children(log)
-            .when(self.palette_open, |this| {
-                this.child(div().absolute().inset_0().child(self.palette.clone()))
+            .children(index_menu)
+            .when(self.command_bar_open, |this| {
+                this.child(div().absolute().inset_0().child(self.command_bar.clone()))
             })
     }
 }

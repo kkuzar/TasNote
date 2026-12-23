@@ -18,8 +18,15 @@ pub enum DetailsView {
     Outline,
     References,
     Backlinks,
+    Inspector,
     Info,
 }
+
+/// The views of a document in Bytes.
+const BYTE_VIEWS: &[(DetailsView, &str)] = &[
+    (DetailsView::Inspector, "Inspector"),
+    (DetailsView::Info, "Info"),
+];
 
 const VIEWS: &[(DetailsView, &str)] = &[
     (DetailsView::Outline, "Outline"),
@@ -44,6 +51,8 @@ pub struct Details {
     pub outline: Vec<OutlineItem>,
     /// The word of the References view.
     pub word: Option<String>,
+    /// The CommandBar input, when References holds its results.
+    pub heading: Option<String>,
     pub references: Vec<Location>,
     pub backlinks: Vec<Location>,
 }
@@ -55,6 +64,7 @@ impl Default for Details {
             view: DetailsView::Outline,
             outline: Vec::new(),
             word: None,
+            heading: None,
             references: Vec::new(),
             backlinks: Vec::new(),
         }
@@ -134,8 +144,10 @@ fn info(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
         field("Path", entry.path.clone(), cx),
         field("Language", entry.kind.language.clone(), cx),
         field("Size", size_label(entry.page.len(cx) as u64), cx),
-        field("Encoding", entry.encoding.label(), cx),
     ];
+    if entry.mode != crate::editor::ModeChip::Bytes {
+        children.push(field("Encoding", entry.encoding.label(), cx));
+    }
     if let Some(doc) = &app.doc {
         if !doc.tags.is_empty() {
             let tags: Vec<_> = doc.tags.iter().map(|t| format!("#{t}")).collect();
@@ -166,7 +178,11 @@ fn info(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
 }
 
 pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
-    let switch = segmented(VIEWS, app.details.view, TasApp::set_details_view, cx);
+    let views = match app.active_entry().map(|e| e.mode) {
+        Some(crate::editor::ModeChip::Bytes) => BYTE_VIEWS,
+        _ => VIEWS,
+    };
+    let switch = segmented(views, app.details.view, TasApp::set_details_view, cx);
     let current = app.active_entry().map(|e| e.path.clone());
     let view = match app.details.view {
         DetailsView::Outline => {
@@ -191,14 +207,15 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
                 None,
                 cx,
             );
-            let empty = if app.details.word.is_some() {
+            let title = app.details.word.clone().or(app.details.heading.clone());
+            let empty = if title.is_some() {
                 "No references"
             } else {
                 "⇧F12 on a word lists its references"
             };
             v_flex()
                 .size_full()
-                .when_some(app.details.word.clone(), |this, word| {
+                .when_some(title, |this, word| {
                     this.child(
                         div()
                             .px_3()
@@ -225,6 +242,7 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
             );
             list("backlinks", items, "No backlinks", cx)
         }
+        DetailsView::Inspector => crate::inspector::render(app, cx),
         DetailsView::Info => info(app, cx),
     };
     v_flex()

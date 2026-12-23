@@ -2,6 +2,7 @@
 //! TaskMeter, SyncState and IndexState on the right. Also the NoticeLog behind the Notice.
 
 use crate::app::TasApp;
+use crate::command_bar::thousands;
 use crate::editor::{LineEnding, ModeChip};
 use crate::{sync_ui, theme};
 use gpui::{
@@ -103,6 +104,14 @@ pub fn index_progress(done: usize, total: usize) -> Option<f32> {
     (total > 0).then(|| (done as f32 / total as f32).min(1.))
 }
 
+/// What Esc stops: the first task the user started. Indexing runs by itself and goes on.
+pub fn escape_cancel(meters: &[TaskMeter]) -> Option<Cancel> {
+    meters
+        .iter()
+        .filter(|m| m.id != "index")
+        .find_map(|m| m.cancel.clone())
+}
+
 /// The IndexState text. While it is not Ready, results are partial.
 pub fn index_label(state: &IndexState) -> String {
     match state {
@@ -113,7 +122,11 @@ pub fn index_label(state: &IndexState) -> String {
             Some(p) => format!("Building {:.0}%", p * 100.),
             None => "Building".into(),
         },
-        IndexState::Ready { .. } => "Index ready".into(),
+        IndexState::Ready { files, lines } => format!(
+            "Index ready ({} files · {} lines)",
+            thousands(*files),
+            thousands(*lines)
+        ),
         IndexState::Stale { .. } => "Index stale".into(),
         IndexState::Paused => "Index paused".into(),
         IndexState::Error(_) => "Index error".into(),
@@ -167,11 +180,20 @@ fn chip(
 fn mode_chip(mode: ModeChip, live_ok: bool, cx: &mut Context<TasApp>) -> AnyElement {
     let label = match mode {
         ModeChip::Text => "Text",
+        ModeChip::Bytes => "Bytes",
         ModeChip::Live => "Live",
     };
-    let chip = div()
-        .id("mode-chip-box")
-        .child(chip("mode-chip", label, cx));
+    let chip = div().id("mode-chip-box").child(match mode {
+        // Amber: typing overwrites.
+        ModeChip::Bytes => div()
+            .px_1p5()
+            .rounded_sm()
+            .bg(cx.theme().primary)
+            .text_color(cx.theme().primary_foreground)
+            .child(label)
+            .into_any_element(),
+        _ => chip("mode-chip", label, cx),
+    });
     chip.when(live_ok, |this| {
         this.cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.toggle_live(window, cx)))
@@ -181,7 +203,8 @@ fn mode_chip(mode: ModeChip, live_ok: bool, cx: &mut Context<TasApp>) -> AnyElem
 
 pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
     let entry = app.active_entry();
-    let position = entry.map(|e| {
+    let bytes = app.bytes_status(cx).or_else(|| app.big_status(cx));
+    let position = entry.filter(|_| bytes.is_none()).map(|e| {
         let (line, column) = e.page.caret(cx);
         let size = size_label(e.page.len(cx) as u64);
         (line, column, size, e.kind.language.clone())
@@ -203,6 +226,12 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
                 .flex_none()
                 .text_color(cx.theme().warning)
                 .child(label)
+        }))
+        .children(bytes.map(|parts| {
+            h_flex()
+                .flex_none()
+                .gap_3()
+                .children(parts.into_iter().map(|p| div().child(p)))
         }))
         .children(position.map(|(line, column, size, language)| {
             h_flex()
@@ -234,7 +263,8 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
                 .child(n.text)
         }));
 
-    let meters = app.meters.iter().map(|meter| {
+    let big_meters = app.big_meters(cx);
+    let meters = app.meters.iter().chain(&big_meters).map(|meter| {
         let cancel = meter.cancel.clone();
         h_flex()
             .gap_1p5()
@@ -297,15 +327,11 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
                     .gap_1p5()
                     .child(dot(index_color))
                     .child(index_label(&app.index_state))
-                    // A stopped index starts again on a click.
-                    .when(
-                        matches!(app.index_state, IndexState::Off | IndexState::Error(_)),
-                        |this| {
-                            this.cursor_pointer().on_click(
-                                cx.listener(|this, _, window, cx| this.reindex(window, cx)),
-                            )
-                        },
-                    ),
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.index_menu = !this.index_menu;
+                        cx.notify();
+                    })),
             )
         });
 
@@ -321,6 +347,73 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
         .text_color(muted)
         .child(left)
         .child(right)
+        .into_any_element()
+}
+
+/// The entries of the index menu: what makes sense in this state.
+fn index_menu_entries(state: &IndexState) -> &'static [&'static str] {
+    match state {
+        IndexState::Building { .. } => &["Pause", "Rebuild"],
+        IndexState::Paused => &["Resume", "Rebuild"],
+        _ => &["Rebuild"],
+    }
+}
+
+/// Pause, Resume and Rebuild, above the IndexState; a click outside closes it.
+pub fn render_index_menu(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
+    let hover = cx.theme().list_hover;
+    let error = match &app.index_state {
+        IndexState::Error(error) => Some(error.clone()),
+        _ => None,
+    };
+    let entries: Vec<_> = index_menu_entries(&app.index_state)
+        .iter()
+        .map(|&label| {
+            div()
+                .id(label)
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.index_menu = false;
+                    match label {
+                        "Pause" => this.pause_indexing(true, window, cx),
+                        "Resume" => this.pause_indexing(false, window, cx),
+                        _ => this.reindex(window, cx),
+                    }
+                    cx.notify();
+                }))
+                .child(label)
+        })
+        .collect();
+    div()
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.index_menu = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            v_flex()
+                .absolute()
+                .right(px(8.))
+                .bottom(px(theme::STATUS_BAR_HEIGHT + 4.))
+                .w(px(180.))
+                .py_1()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded_md()
+                .shadow_lg()
+                .text_size(px(12.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(error.map(|e| div().px_3().py_1().text_color(cx.theme().danger).child(e)))
+                .children(entries),
+        )
         .into_any_element()
 }
 
@@ -386,6 +479,21 @@ mod tests {
     }
 
     #[test]
+    fn escape_leaves_indexing_alone() {
+        let meter = |id, stops: bool| TaskMeter {
+            id,
+            label: String::new(),
+            progress: None,
+            cancel: stops.then(|| {
+                Rc::new(|_: &mut TasApp, _: &mut Window, _: &mut Context<TasApp>| {}) as Cancel
+            }),
+        };
+        assert!(escape_cancel(&[meter("index", true)]).is_none());
+        assert!(escape_cancel(&[meter("index", true), meter("search", true)]).is_some());
+        assert!(escape_cancel(&[meter("save", false)]).is_none());
+    }
+
+    #[test]
     fn sizes_and_states() {
         assert_eq!(size_label(512), "512 B");
         assert_eq!(size_label(3 * 1024 + 205), "3.2 KB");
@@ -397,5 +505,19 @@ mod tests {
         };
         assert_eq!(index_label(&building), "Building 42%");
         assert_eq!(index_progress(5, 0), None);
+        let ready = IndexState::Ready {
+            files: 1234,
+            lines: 56789,
+        };
+        assert_eq!(
+            index_label(&ready),
+            "Index ready (1,234 files · 56,789 lines)"
+        );
+        assert_eq!(index_menu_entries(&ready), ["Rebuild"]);
+        assert_eq!(index_menu_entries(&building), ["Pause", "Rebuild"]);
+        assert_eq!(
+            index_menu_entries(&IndexState::Paused),
+            ["Resume", "Rebuild"]
+        );
     }
 }

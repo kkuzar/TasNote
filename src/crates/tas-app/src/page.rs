@@ -153,7 +153,7 @@ pub fn render(app: &TasApp, window: &mut Window, cx: &mut Context<TasApp>) -> An
     let content = match app.active_entry() {
         None => start_page(app, cx),
         Some(entry) => match entry.mode {
-            ModeChip::Text => entry.page.element(app.locked()),
+            ModeChip::Text | ModeChip::Bytes => entry.page.element(app.locked() || entry.read_only),
             ModeChip::Live => preview::render(app, window, cx),
         },
     };

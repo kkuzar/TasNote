@@ -38,6 +38,15 @@ impl Provider {
     }
 }
 
+/// "*.tmp, drafts/" as patterns.
+fn skip_patterns(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Why the settings cannot be used yet.
 fn problem(backend: &BackendConfig, passphrase: &str, again: &str) -> Option<&'static str> {
     match backend {
@@ -60,6 +69,7 @@ struct Fields {
     passphrase: Entity<InputState>,
     again: Entity<InputState>,
     interval: Entity<InputState>,
+    skip: Entity<InputState>,
 }
 
 /// The Vault whose settings are shown.
@@ -181,6 +191,11 @@ impl SettingsWindow {
                     "0 = only on request",
                     false,
                 ),
+                skip: field(
+                    base.sync_exclude.join(", "),
+                    "*.tmp, drafts/, private",
+                    false,
+                ),
             };
             Target { root, base, fields }
         });
@@ -280,6 +295,7 @@ impl SettingsWindow {
         let config = Config {
             sync: Some(backend),
             sync_interval_minutes: interval.unwrap_or(0),
+            sync_exclude: skip_patterns(&target.fields.skip.read(cx).value()),
             ..target.base.clone()
         };
         let (app, root) = (self.app.clone(), target.root.clone());
@@ -423,6 +439,10 @@ impl SettingsWindow {
                     .child("A lost passphrase cannot be recovered."),
             )
             .child(row("Automatic sync every N minutes", &f.interval))
+            .child(row(
+                "Skip these paths (globs, separated by commas)",
+                &f.skip,
+            ))
             .children(result)
             .child(
                 h_flex()
@@ -524,6 +544,12 @@ mod tests {
         assert_eq!(Provider::of(Some(&r2)), Provider::R2);
         let folder = BackendConfig::Fs { root: "/x".into() };
         assert_eq!(Provider::of(Some(&folder)), Provider::Folder);
+    }
+
+    #[test]
+    fn skip_paths_split_at_commas() {
+        assert_eq!(skip_patterns(" *.tmp, drafts/ ,,"), ["*.tmp", "drafts/"]);
+        assert!(skip_patterns("  ").is_empty());
     }
 
     #[test]

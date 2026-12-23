@@ -9,6 +9,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 tas-doc = { path = "crates/tas-doc" }
+tas-buffer = { path = "crates/tas-buffer" }
 tas-syntax = { path = "crates/tas-syntax" }
 tas-index = { path = "crates/tas-index" }
 tas-sync = { path = "crates/tas-sync" }

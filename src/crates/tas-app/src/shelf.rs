@@ -10,8 +10,8 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
-use std::collections::HashSet;
-use tas_workspace::{Location, TaskHit, TreeEntry};
+use std::collections::{HashMap, HashSet};
+use tas_workspace::{DirEntry, Location, TaskHit, Workspace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShelfView {
@@ -34,10 +34,53 @@ impl ShelfView {
     }
 }
 
+/// The listed children of each folder of the Files view; `""` is the root.
+pub type Dirs = HashMap<String, Vec<DirEntry>>;
+
+/// One row of the Files view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub entry: DirEntry,
+    pub depth: usize,
+}
+
+/// Lists the root and the expanded folders, and nothing else. A folder that is gone lists
+/// as nothing.
+pub fn load_dirs(ws: &Workspace, expanded: &HashSet<String>) -> Dirs {
+    std::iter::once("")
+        .chain(expanded.iter().map(String::as_str))
+        .filter_map(|dir| Some((dir.to_owned(), ws.list_dir(dir).ok()?)))
+        .collect()
+}
+
+/// The rows: the root's children, and below each expanded folder its own.
+pub fn flatten(dirs: &Dirs, expanded: &HashSet<String>) -> Vec<Node> {
+    fn walk(dirs: &Dirs, expanded: &HashSet<String>, dir: &str, depth: usize, out: &mut Vec<Node>) {
+        for entry in dirs.get(dir).into_iter().flatten() {
+            out.push(Node {
+                entry: entry.clone(),
+                depth,
+            });
+            if entry.is_dir && expanded.contains(&entry.path) {
+                walk(dirs, expanded, &entry.path, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dirs, expanded, "", 0, &mut out);
+    out
+}
+
 pub struct Shelf {
     pub open: bool,
     pub view: ShelfView,
-    pub tree: Vec<TreeEntry>,
+    pub dirs: Dirs,
+    /// [`flatten`] of `dirs`.
+    pub tree: Vec<Node>,
+    /// The running listing; a newer one replaces it.
+    pub tree_task: Task<()>,
+    /// Scroll to `revealed` when the next listing arrives.
+    pub scroll_pending: bool,
     pub expanded: HashSet<String>,
     /// The file or folder a Path segment asked for.
     pub revealed: Option<String>,
@@ -54,7 +97,10 @@ impl Shelf {
         Self {
             open: false,
             view: ShelfView::Files,
+            dirs: Dirs::new(),
             tree: Vec::new(),
+            tree_task: Task::ready(()),
+            scroll_pending: false,
             expanded: HashSet::new(),
             revealed: None,
             scroll: UniformListScrollHandle::default(),
@@ -69,7 +115,10 @@ impl Shelf {
     /// Forgets the data of the last Space.
     pub fn reset(&mut self) {
         self.view = ShelfView::Files;
+        self.dirs.clear();
         self.tree.clear();
+        self.tree_task = Task::ready(());
+        self.scroll_pending = false;
         self.expanded.clear();
         self.revealed = None;
         self.hits.clear();
@@ -88,12 +137,26 @@ impl Shelf {
         self.revealed = Some(path.to_owned());
     }
 
+    /// Takes a new listing.
+    pub fn set_dirs(&mut self, dirs: Dirs) {
+        self.dirs = dirs;
+        self.rebuild();
+        if std::mem::take(&mut self.scroll_pending) {
+            self.scroll_to_revealed();
+        }
+    }
+
+    /// Makes the rows again from what is listed.
+    pub fn rebuild(&mut self) {
+        self.tree = flatten(&self.dirs, &self.expanded);
+    }
+
     /// Scrolls the Files view to the revealed row.
-    pub fn scroll_to_revealed(&self) {
+    fn scroll_to_revealed(&self) {
         let found = self
             .revealed
             .as_ref()
-            .and_then(|p| self.tree.iter().position(|e| &e.path == p));
+            .and_then(|p| self.tree.iter().position(|n| &n.entry.path == p));
         if let Some(ix) = found {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
@@ -236,58 +299,61 @@ pub fn hint(text: &'static str, cx: &Context<TasApp>) -> AnyElement {
         .into_any_element()
 }
 
+/// Virtualized: only the rows on screen are built, so a folder of 100,000 files scrolls.
 fn files(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
-    let entries = app.shelf.tree.clone();
-    let current = app.active_entry().map(|e| e.path.clone());
-    let revealed = app.shelf.revealed.clone();
-    let expanded = app.shelf.expanded.clone();
-    if entries.is_empty() {
+    if app.shelf.tree.is_empty() {
         return hint("No files", cx);
     }
     uniform_list(
         "tree",
-        entries.len(),
-        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-            let theme = cx.theme().clone();
-            range
-                .map(|ix| {
-                    let entry = &entries[ix];
-                    let selected = current.as_deref() == Some(entry.path.as_str())
-                        || revealed.as_deref() == Some(entry.path.as_str());
-                    let icon = match (entry.is_dir, expanded.contains(&entry.path)) {
-                        (true, true) => "▾",
-                        (true, false) => "▸",
-                        (false, _) => " ",
-                    };
-                    let path = entry.path.clone();
-                    let is_dir = entry.is_dir;
-                    h_flex()
-                        .id(("entry", ix))
-                        .w_full()
-                        .h(px(24.))
-                        .pl(px(10. + 14. * entry.depth as f32))
-                        .gap_1()
-                        .text_size(px(13.))
-                        .cursor_pointer()
-                        .when(selected, |this| this.bg(theme.list_active))
-                        .hover(|s| s.bg(theme.list_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if is_dir {
-                                this.toggle_folder(&path, window, cx);
-                            } else {
-                                this.open_file(&path, None, window, cx);
-                            }
-                        }))
-                        .child(
-                            div()
-                                .w(px(10.))
-                                .text_color(theme.muted_foreground)
-                                .child(icon),
-                        )
-                        .child(div().truncate().child(entry.name.clone()))
-                })
-                .collect()
-        }),
+        app.shelf.tree.len(),
+        cx.processor(
+            move |app: &mut TasApp, range: std::ops::Range<usize>, _, cx| {
+                let theme = cx.theme().clone();
+                let current = app.active_entry().map(|e| e.path.as_str());
+                let revealed = app.shelf.revealed.as_deref();
+                range
+                    .filter_map(|ix| Some((ix, app.shelf.tree.get(ix)?)))
+                    .map(|(ix, node)| {
+                        let entry = &node.entry;
+                        let selected = current == Some(entry.path.as_str())
+                            || revealed == Some(entry.path.as_str());
+                        let open = app.shelf.expanded.contains(&entry.path);
+                        let icon = match (entry.is_dir && entry.has_children, open) {
+                            (true, true) => "▾",
+                            (true, false) => "▸",
+                            (false, _) => " ",
+                        };
+                        let path = entry.path.clone();
+                        let is_dir = entry.is_dir;
+                        h_flex()
+                            .id(("entry", ix))
+                            .w_full()
+                            .h(px(24.))
+                            .pl(px(10. + 14. * node.depth as f32))
+                            .gap_1()
+                            .text_size(px(13.))
+                            .cursor_pointer()
+                            .when(selected, |this| this.bg(theme.list_active))
+                            .hover(|s| s.bg(theme.list_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if is_dir {
+                                    this.toggle_folder(&path, window, cx);
+                                } else {
+                                    this.open_file(&path, None, window, cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(10.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(icon),
+                            )
+                            .child(div().truncate().child(entry.name.clone()))
+                    })
+                    .collect()
+            },
+        ),
     )
     .track_scroll(&app.shelf.scroll)
     .size_full()
@@ -398,6 +464,40 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_the_expanded_listings_only() {
+        let entry = |path: &str, is_dir| DirEntry {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir,
+            has_children: is_dir,
+        };
+        let dirs = Dirs::from([
+            ("".into(), vec![entry("src", true), entry("a.md", false)]),
+            ("src".into(), vec![entry("src/m", true)]),
+            ("src/m".into(), vec![entry("src/m/x.rs", false)]),
+        ]);
+        let paths = |open: &[&str]| -> Vec<(String, usize)> {
+            let expanded = open.iter().map(|s| (*s).to_owned()).collect();
+            flatten(&dirs, &expanded)
+                .into_iter()
+                .map(|n| (n.entry.path, n.depth))
+                .collect()
+        };
+        assert_eq!(paths(&[]), [("src".into(), 0), ("a.md".into(), 0)]);
+        // A listed folder under a closed one stays hidden.
+        assert_eq!(paths(&["src/m"]).len(), 2);
+        assert_eq!(
+            paths(&["src", "src/m"]),
+            [
+                ("src".into(), 0),
+                ("src/m".into(), 1),
+                ("src/m/x.rs".into(), 2),
+                ("a.md".into(), 0)
+            ]
+        );
+    }
 
     #[test]
     fn views_by_space() {

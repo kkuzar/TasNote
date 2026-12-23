@@ -1,17 +1,24 @@
 //! The open documents (one [`StackEntry`] per file) and the content of the Page.
 
 use crate::app::TasApp;
+use crate::big_page::BigPage;
+use crate::byte_view::ByteView;
 use crate::save::{self, DiskHash};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement as _,
-    Styled as _, Subscription, Window, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement as _,
+    Pixels, Styled as _, Subscription, Window, px,
 };
+use gpui_component::RopeExt as _;
 use gpui_component::input::{Editor, EditorState, Position};
 use tas_workspace::{FileKind, Workspace};
 
 /// What the Page shows. The big-file engine (tas-buffer) plugs in as a second variant.
 pub enum PageContent {
     Text(Entity<EditorState>),
+    /// The ByteView; its text is not available.
+    Bytes(Entity<ByteView>),
+    /// The big-file Page (tas-buffer); `text` gives only its first MB.
+    Big(Entity<BigPage>),
 }
 
 impl PageContent {
@@ -19,6 +26,8 @@ impl PageContent {
     pub fn text(&self, cx: &App) -> String {
         match self {
             Self::Text(e) => e.read(cx).value().to_string(),
+            Self::Bytes(_) => String::new(),
+            Self::Big(v) => v.read(cx).head_text(),
         }
     }
 
@@ -26,18 +35,23 @@ impl PageContent {
     pub fn len(&self, cx: &App) -> usize {
         match self {
             Self::Text(e) => e.read(cx).text().len(),
+            Self::Bytes(v) => v.read(cx).len() as usize,
+            Self::Big(v) => v.read(cx).len() as usize,
         }
     }
 
     pub fn set_text(&self, text: String, window: &mut Window, cx: &mut App) {
         match self {
             Self::Text(e) => e.update(cx, |e, cx| e.set_value(text, window, cx)),
+            Self::Bytes(_) | Self::Big(_) => {}
         }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match self {
             Self::Text(e) => e.focus_handle(cx).focus(window, cx),
+            Self::Bytes(v) => v.focus_handle(cx).focus(window, cx),
+            Self::Big(v) => v.focus_handle(cx).focus(window, cx),
         }
     }
 
@@ -48,6 +62,13 @@ impl PageContent {
                 let pos = e.read(cx).cursor_position();
                 (pos.line, pos.character)
             }
+            Self::Bytes(_) => (0, 0),
+            Self::Big(v) => v
+                .read(cx)
+                .caret_position()
+                .map_or((0, 0), |(line, _, col)| {
+                    (u32::try_from(line).unwrap_or(u32::MAX), col)
+                }),
         }
     }
 
@@ -57,6 +78,44 @@ impl PageContent {
             Self::Text(e) => e.update(cx, |e, cx| {
                 e.set_cursor_position(Position::new(line, 0), window, cx)
             }),
+            Self::Bytes(_) => {}
+            Self::Big(v) => v.update(cx, |v, cx| v.goto_line(line.into(), cx)),
+        }
+    }
+
+    /// The `:line:column` Jump, 0-based; a column past the end stops there.
+    pub fn go_to(&self, line: u32, column: u32, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| {
+                e.set_cursor_position(Position::new(line, column), window, cx)
+            }),
+            Self::Bytes(_) => {}
+            Self::Big(v) => v.update(cx, |v, cx| v.go_to(line.into(), column, cx)),
+        }
+    }
+
+    /// The `0x` Jump: the caret on byte `offset`, clamped to the text.
+    pub fn goto_offset(&self, offset: u64, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| {
+                let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+                let position = e.text().offset_to_position(offset.min(e.text().len()));
+                e.set_cursor_position(position, window, cx)
+            }),
+            Self::Bytes(v) => v.update(cx, |v, cx| v.goto_offset(offset, cx)),
+            Self::Big(v) => v.update(cx, |v, cx| v.goto_offset(offset, cx)),
+        }
+    }
+
+    /// Where the caret was last drawn, in the window; `None` when it is out of view.
+    pub fn caret_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        match self {
+            Self::Text(e) => {
+                let state = e.read(cx);
+                state.range_to_bounds(&(state.cursor()..state.cursor()))
+            }
+            Self::Bytes(_) => None,
+            Self::Big(v) => v.read(cx).caret_bounds(),
         }
     }
 
@@ -66,6 +125,8 @@ impl PageContent {
                 let state = e.read(cx);
                 word_at(&state.value(), state.cursor())
             }
+            Self::Bytes(_) => None,
+            Self::Big(v) => v.read(cx).word_at_caret(),
         }
     }
 
@@ -78,6 +139,9 @@ impl PageContent {
                 .h_full()
                 .line_height(px(crate::theme::PAGE_LINE_HEIGHT))
                 .into_any_element(),
+            Self::Bytes(v) => v.clone().into_any_element(),
+            // The big-file Page keeps its own lock (changed on disk).
+            Self::Big(v) => v.clone().into_any_element(),
         }
     }
 }
@@ -87,6 +151,7 @@ impl PageContent {
 pub enum ModeChip {
     #[default]
     Text,
+    Bytes,
     /// Notes render in place (Markdown and AsciiDoc only).
     Live,
 }
@@ -158,6 +223,12 @@ pub struct StackEntry {
     /// Counts edits, so a save that finishes after a newer edit keeps the document dirty.
     pub version: u64,
     pub disk_hash: DiskHash,
+    /// The text Page, kept while the document shows in Bytes.
+    pub text_page: Option<PageContent>,
+    /// The text is not the file (lossy decoding): no typing.
+    pub read_only: bool,
+    /// Follows the ByteView.
+    pub bytes_subscription: Option<Subscription>,
     _subscription: Subscription,
 }
 
@@ -189,6 +260,53 @@ impl StackEntry {
             dirty: false,
             version: 0,
             disk_hash,
+            text_page: None,
+            read_only: false,
+            bytes_subscription: None,
+            _subscription: subscription,
+        }
+    }
+
+    /// A document that opens straight in Bytes (a binary file).
+    pub fn bytes(path: String, view: Entity<ByteView>, subscription: Subscription) -> Self {
+        Self {
+            kind: Workspace::file_kind(&path),
+            path,
+            page: PageContent::Bytes(view),
+            mode: ModeChip::Bytes,
+            encoding: EncodingChip {
+                bom: false,
+                ending: LineEnding::Lf,
+            },
+            dirty: false,
+            version: 0,
+            disk_hash: DiskHash::new(save::hash("").into()),
+            text_page: None,
+            read_only: false,
+            bytes_subscription: Some(subscription),
+            _subscription: Subscription::new(|| {}),
+        }
+    }
+
+    /// A document in the big-file Page.
+    pub fn big(
+        path: String,
+        view: Entity<BigPage>,
+        encoding: EncodingChip,
+        subscription: Subscription,
+    ) -> Self {
+        Self {
+            kind: Workspace::file_kind(&path),
+            path,
+            page: PageContent::Big(view),
+            mode: ModeChip::Text,
+            encoding,
+            dirty: false,
+            version: 0,
+            disk_hash: DiskHash::new(save::hash("").into()),
+            text_page: None,
+            read_only: false,
+            bytes_subscription: None,
             _subscription: subscription,
         }
     }

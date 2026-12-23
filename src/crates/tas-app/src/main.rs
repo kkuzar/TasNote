@@ -5,12 +5,16 @@
 //! the StartPage.
 
 mod app;
+mod big_page;
 mod bookmarks;
+mod byte_view;
+mod command_bar;
 mod details;
 mod editor;
+mod inspector;
 mod mermaid;
 mod page;
-mod palette;
+mod peek;
 mod preview;
 mod save;
 mod settings;
@@ -44,6 +48,7 @@ actions!(
         GoToSymbol,
         FindUsages,
         GoToDefinition,
+        PeekUsages,
         SearchText,
         StackList,
         StackNext,
@@ -51,6 +56,7 @@ actions!(
         ToggleShelf,
         ToggleDetails,
         ToggleLive,
+        ToggleBytes,
         Dismiss,
         ThemeSystem,
         ThemeDark,
@@ -71,6 +77,7 @@ fn main() {
             gpui_component::init(cx);
             theme::install(cx);
             bind_keys(cx);
+            big_page::bind_keys(cx);
             let updates = updater::start();
             cx.on_action(|_: &CheckForUpdates, _| updater::check());
             set_menus(updates, cx);
@@ -122,6 +129,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-t", GoToSymbol, None),
         KeyBinding::new("shift-f12", FindUsages, None),
         KeyBinding::new("f12", GoToDefinition, None),
+        KeyBinding::new("alt-f12", PeekUsages, None),
         KeyBinding::new("cmd-shift-f", SearchText, None),
         // The editor binds cmd-shift-f to Replace; project search wins inside it too.
         KeyBinding::new("cmd-shift-f", SearchText, Some("Input")),
@@ -131,6 +139,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-1", ToggleShelf, None),
         KeyBinding::new("cmd-2", ToggleDetails, None),
         KeyBinding::new("cmd-shift-l", ToggleLive, None),
+        KeyBinding::new("cmd-shift-b", ToggleBytes, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("escape", Dismiss, Some("TasApp")),
         KeyBinding::new("cmd-q", Quit, None),
@@ -161,6 +170,7 @@ fn set_menus(updates: bool, cx: &mut App) {
             MenuItem::action("Command Bar…", CommandBar),
             MenuItem::action("Go to Symbol…", GoToSymbol),
             MenuItem::action("Go to Definition", GoToDefinition),
+            MenuItem::action("Peek Usages", PeekUsages),
             MenuItem::action("Find Usages", FindUsages),
             MenuItem::action("Search", SearchText),
             MenuItem::separator(),
@@ -172,6 +182,7 @@ fn set_menus(updates: bool, cx: &mut App) {
             MenuItem::action("Shelf", ToggleShelf),
             MenuItem::action("Details", ToggleDetails),
             MenuItem::action("Live", ToggleLive),
+            MenuItem::action("Bytes", ToggleBytes),
             MenuItem::separator(),
             MenuItem::action("Follow System Theme", ThemeSystem),
             MenuItem::action("Dark Theme", ThemeDark),

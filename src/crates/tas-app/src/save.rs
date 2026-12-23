@@ -187,6 +187,12 @@ impl TasApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        if let Some(view) = self.byte_view(&path) {
+            return self.save_bytes(path, view, window, cx);
+        }
+        if let Some(view) = self.big_page(&path) {
+            return self.save_big(view, cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
             save_flow(this, path, overwrite, cx).await == Some(true)
         })
