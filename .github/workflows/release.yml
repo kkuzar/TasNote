@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    # Private repository: the owner's Mac only, never a paid GitHub runner.
+    runs-on: [self-hosted, studio]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Read version
+        run: |
+          version=$(bash -c 'source scripts/lib.sh && app_version')
+          [ -n "$version" ] || { echo "::error::No version in src/Cargo.toml"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Import signing assets
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD KEYCHAIN_PASSWORD API_KEY_BASE64 API_KEY_ID API_ISSUER_ID; do
+            [ -n "${!name:-}" ] || { echo "::error::A signing secret is empty ($name). See docs/release.md"; exit 1; }
+          done
+          dir="$RUNNER_TEMP/signing"
+          rm -rf "$dir"; mkdir -p "$dir"
+          keychain="$dir/build.keychain-db"
+          echo "SIGNING_DIR=$dir" >> "$GITHUB_ENV"
+          echo "SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$dir/cert.p12"
+          printf '%s' "$API_KEY_BASE64" | base64 --decode > "$dir/AuthKey.p8"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$dir/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$dir/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          # Put the build keychain first. delete-keychain removes it from the list again.
+          existing=()
+          while IFS= read -r k; do existing+=("$k"); done < <(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+
+          # Use the SHA-1: the owner's login keychain has an identity with the same name.
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')
+          [ -n "$identity" ] || { echo "::error::The p12 has no Developer ID Application identity"; exit 1; }
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build app
+        run: BUILD_NUMBER="$GITHUB_RUN_NUMBER" scripts/build-app.sh --release
+
+      - name: Sign and notarize
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: ASC_KEY_PATH="$SIGNING_DIR/AuthKey.p8" scripts/sign-notarize.sh
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            # A manual run makes a draft. A tag push publishes.
+            if [ "$GITHUB_REF_TYPE" = tag ]; then mode=--verify-tag; else mode=--draft; fi
+            gh release create "$tag" "$mode" --target "$GITHUB_SHA" --title "TasNote $VERSION" --generate-notes
+          fi
+          gh release upload "$tag" "dist/TasNote-$VERSION.dmg" --clobber
+
+      - name: Delete signing assets
+        if: always()
+        run: |
+          [ -n "${SIGNING_DIR:-}" ] || exit 0
+          security delete-keychain "$SIGN_KEYCHAIN" 2>/dev/null || true
+          rm -rf "$SIGNING_DIR"
