@@ -206,18 +206,17 @@ impl TasApp {
         cx: &mut Context<Self>,
     ) {
         let answer = self.ask_conflict(&path, cx);
-        cx.spawn_in(window, async move |this, cx| match answer.await {
-            Ok(0) => {
-                if let Ok(task) = this.update_in(cx, |this, window, cx| {
-                    this.save_document(path, true, window, cx)
-                }) {
-                    task.await;
+        cx.spawn_in(window, async move |this, cx| {
+            match answer.await.ok().and_then(choice) {
+                Some(Choice::Reload) => {
+                    reload(this, path, cx).await;
                 }
+                Some(Choice::KeepMine) => keep_mine(this, path, cx).await,
+                Some(Choice::SaveAs) => {
+                    keep_both(this, path, cx).await;
+                }
+                None => {}
             }
-            Ok(1) => {
-                keep_both(this, path, cx).await;
-            }
-            _ => {}
         })
         .detach();
     }
@@ -226,7 +225,7 @@ impl TasApp {
         self.ask(
             format!("{path} changed on disk"),
             "Another program or a sync changed or removed this file.".into(),
-            &["Overwrite", "Keep both", "Cancel"],
+            CHANGED_ON_DISK,
             Some(path.to_owned()),
             true,
             cx,
@@ -291,10 +290,11 @@ async fn save_flow(
                     })
                     .ok()?
                     .await;
-                match answer {
-                    Ok(0) => overwrite = true,
-                    Ok(1) => return Some(keep_both(this, path, cx).await),
-                    _ => return Some(false),
+                match answer.ok().and_then(choice) {
+                    Some(Choice::Reload) => return Some(reload(this, path, cx).await),
+                    Some(Choice::KeepMine) => overwrite = true,
+                    Some(Choice::SaveAs) => return Some(keep_both(this, path, cx).await),
+                    None => return Some(false),
                 }
             }
             Err(err) => {
@@ -306,6 +306,83 @@ async fn save_flow(
             }
         }
     }
+}
+
+/// The buttons of the changed-on-disk PromptStrip (docs/design/ui.md).
+const CHANGED_ON_DISK: &[&str] = &["Reload", "Keep mine", "Save As"];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    /// The document shows the version on disk; the typed text is gone.
+    Reload,
+    /// The typed text stays and the next save writes over the version on disk.
+    KeepMine,
+    /// The typed text goes to a copy; the document shows the version on disk.
+    SaveAs,
+}
+
+fn choice(button: usize) -> Option<Choice> {
+    match *CHANGED_ON_DISK.get(button)? {
+        "Reload" => Some(Choice::Reload),
+        "Keep mine" => Some(Choice::KeepMine),
+        _ => Some(Choice::SaveAs),
+    }
+}
+
+/// Reload: the document takes the version on disk. `false` if it cannot be read.
+async fn reload(this: WeakEntity<TasApp>, path: String, cx: &mut AsyncWindowContext) -> bool {
+    let Ok(Some(store)) = this.update(cx, |this, _| this.store.clone()) else {
+        return false;
+    };
+    let rel = path.clone();
+    let disk = cx
+        .background_executor()
+        .spawn(async move { store.read(&rel) })
+        .await;
+    this.update_in(cx, |this, window, cx| {
+        let disk = match disk {
+            Ok(disk) => disk,
+            Err(err) => {
+                this.notify_error(format!("Cannot reload {path}: {err:#}"), cx);
+                return false;
+            }
+        };
+        let Some(ix) = this.entry_index(&path) else {
+            return false;
+        };
+        let entry = &mut this.entries[ix];
+        *entry
+            .disk_hash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hash(&disk);
+        entry.dirty = false;
+        entry.encoding = crate::editor::EncodingChip::detect(&disk);
+        entry.page.set_text(disk, window, cx);
+        if this.active == Some(ix) {
+            this.schedule_preview(Duration::ZERO, window, cx);
+        }
+        cx.notify();
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Keep mine: the version on disk counts as seen, so the next save writes over it. A file that
+/// is gone is asked about again at the save.
+async fn keep_mine(this: WeakEntity<TasApp>, path: String, cx: &mut AsyncWindowContext) {
+    let Ok(Some((store, disk_hash))) = this.update(cx, |this, _| {
+        let entry = &this.entries[this.entry_index(&path)?];
+        Some((this.store.clone()?, entry.disk_hash.clone()))
+    }) else {
+        return;
+    };
+    cx.background_executor()
+        .spawn(async move {
+            if let Ok(disk) = store.read(&path) {
+                *disk_hash.lock().unwrap_or_else(PoisonError::into_inner) = hash(&disk);
+            }
+        })
+        .await;
 }
 
 /// Keep both: the buffer goes to a copy, then the document shows the version on disk.
@@ -399,6 +476,15 @@ mod tests {
         assert!(!is_conflict(seen, Some(buffer), buffer));
         assert!(is_conflict(seen, Some(other), buffer));
         assert!(is_conflict(seen, None, buffer));
+    }
+
+    #[test]
+    fn changed_on_disk_asks_reload_keep_mine_or_save_as() {
+        assert_eq!(CHANGED_ON_DISK, ["Reload", "Keep mine", "Save As"]);
+        assert_eq!(choice(0), Some(Choice::Reload));
+        assert_eq!(choice(1), Some(Choice::KeepMine));
+        assert_eq!(choice(2), Some(Choice::SaveAs));
+        assert_eq!(choice(3), None);
     }
 
     #[test]

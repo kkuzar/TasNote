@@ -16,6 +16,8 @@ pub(super) struct Status {
     /// Cancelled, or indexing is disabled in the config.
     off: bool,
     building: bool,
+    /// The watcher lost events during the build: scan once more when it ends.
+    rescan: bool,
     done: usize,
     /// Files in the index when the build began, or counted by the side walk.
     expected: usize,
@@ -56,6 +58,13 @@ impl Control {
 
     fn current(&self, run: u64) -> bool {
         lock(&self.status).run == run
+    }
+
+    /// The current build and whether a rescan waits for it.
+    #[cfg(test)]
+    pub(super) fn run(&self) -> (u64, bool) {
+        let status = lock(&self.status);
+        (status.run, status.rescan)
     }
 
     pub(super) fn cancel(&self) {
@@ -110,6 +119,7 @@ pub(super) fn start(shared: &Arc<Shared>) {
         run = s.run;
         s.off = !config.enabled;
         s.building = config.enabled;
+        s.rescan = false;
         s.done = 0;
         s.expected = 0;
         s.error = None;
@@ -118,21 +128,60 @@ pub(super) fn start(shared: &Arc<Shared>) {
         return;
     }
     let shared = Arc::clone(shared);
-    std::thread::spawn(move || {
-        let result = build(&shared, run, &config);
-        if shared.control.current(run) {
-            shared.control.update(|s| {
-                s.building = false;
-                s.error = result.as_ref().err().map(|e| format!("{e:#}"));
-            });
-            match result {
-                Ok((indexed, removed)) => {
-                    let _ = shared.events.send(Event::IndexUpdated { indexed, removed });
-                }
-                Err(e) => eprintln!("tasnote: scan failed: {e:#}"),
-            }
+    std::thread::spawn(move || guarded(&shared, run, || build(&shared, run, &config)));
+}
+
+/// A scan from the start, or after the running build if there is one. Nothing while indexing
+/// is off.
+pub(super) fn rescan(shared: &Arc<Shared>) {
+    let mut now = false;
+    shared.control.update(|s| {
+        if s.building {
+            s.rescan = true;
+        } else {
+            now = !s.off;
         }
     });
+    if now {
+        start(shared);
+    }
+}
+
+/// Runs the build `run` and ends its state: a panic is an error, so the state never stays
+/// `Building`.
+pub(super) fn guarded(
+    shared: &Arc<Shared>,
+    run: u64,
+    build: impl FnOnce() -> anyhow::Result<(usize, usize)>,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("index build crashed")));
+    let (mut current, mut again) = (false, false);
+    shared.control.update(|s| {
+        if s.run == run {
+            current = true;
+            s.building = false;
+            s.error = result.as_ref().err().map(|e| format!("{e:#}"));
+            again = std::mem::take(&mut s.rescan);
+        }
+    });
+    if !current {
+        return;
+    }
+    match result {
+        Ok((indexed, removed)) => {
+            let _ = shared.events.send(Event::IndexUpdated {
+                indexed,
+                removed,
+                progress: false,
+                tree: true,
+            });
+        }
+        Err(e) => eprintln!("tasnote: scan failed: {e:#}"),
+    }
+    if again {
+        start(shared);
+    }
 }
 
 /// Returns the number of files indexed and removed since the last progress event.
@@ -170,6 +219,8 @@ fn build(shared: &Arc<Shared>, run: u64, config: &IndexConfig) -> anyhow::Result
             let _ = shared.events.send(Event::IndexUpdated {
                 indexed: indexed - reported.0,
                 removed: removed - reported.1,
+                progress: true,
+                tree: false,
             });
             (reported, last) = ((indexed, removed), Instant::now());
         }

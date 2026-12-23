@@ -26,11 +26,19 @@ fn wait(rx: &Receiver<Event>, mut want: impl FnMut(&Event) -> bool) -> Event {
 
 /// An open workspace whose first scan is done.
 fn opened(dir: &TempDir) -> (Workspace, Receiver<Event>) {
-    let mut ws = Workspace::open(dir.path()).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
     let rx = ws.events().unwrap();
     assert!(ws.events().is_none());
     // The build reports once more after it is ready.
-    wait(&rx, |e| matches!(e, Event::IndexUpdated { .. }));
+    wait(&rx, |e| {
+        matches!(
+            e,
+            Event::IndexUpdated {
+                progress: false,
+                ..
+            }
+        )
+    });
     (ws, rx)
 }
 
@@ -428,7 +436,7 @@ fn external_commands() {
 }
 
 #[test]
-fn lazy_listing_honors_ignore_files_and_excludes() {
+fn lazy_listing_of_a_folder_honors_ignore_files_not_excludes() {
     let dir = folder(&[
         "b.md",
         "A.md",
@@ -468,6 +476,8 @@ fn lazy_listing_honors_ignore_files_and_excludes() {
             row(".github", true, true),
             row("empty", true, false),
             row("sub", true, true),
+            // Left out of the index only.
+            row("vendor", true, true),
             row(".gitignore", false, false),
             row(".ignore", false, false),
             row("A.md", false, false),
@@ -580,15 +590,194 @@ fn watcher_updates_one_file_from_stale_to_ready() {
     // Seen by the watcher and not yet indexed.
     until(|| matches!(ws.index_state(), IndexState::Stale { pending: 1.. }));
     let event = wait(&rx, |e| matches!(e, Event::IndexUpdated { .. }));
-    assert_eq!(
-        event,
-        Event::IndexUpdated {
-            indexed: 1,
-            removed: 0
-        }
+    assert!(
+        matches!(
+            event,
+            Event::IndexUpdated {
+                indexed: 1,
+                removed: 0,
+                progress: false,
+                ..
+            }
+        ),
+        "{event:?}"
     );
     until(|| ws.index_state() == IndexState::Ready { files: 2, lines: 3 });
     assert_eq!(ws.find_symbols("renamed", 5).len(), 1);
+}
+
+#[test]
+fn a_vault_lists_ignored_files_and_hides_only_the_hidden_set() {
+    let dir = folder(&[
+        "note.md",
+        "build/out.md",
+        "skip/s.md",
+        ".DS_Store",
+        ".obsidian/app.json",
+    ]);
+    std::fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".tasnote")).unwrap();
+    std::fs::write(
+        dir.path().join(".tasnote/config.toml"),
+        "[index]\nexclude = [\"skip/\"]\n",
+    )
+    .unwrap();
+    let (ws, _rx) = opened(&dir);
+    assert_eq!(ws.mode(), Mode::Notebook);
+    let names: Vec<String> = ws
+        .list_dir("")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        names,
+        [".obsidian", "build", "skip", ".gitignore", "note.md"]
+    );
+    // The index still leaves them out.
+    assert_eq!(ws.quick_open("", 10), ["note.md"]);
+}
+
+#[test]
+fn the_workspace_is_shared_without_a_lock() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<Workspace>();
+}
+
+#[test]
+fn save_during_a_query_does_not_wait_and_is_indexed_after_it() {
+    let dir = folder(&[]);
+    let (ws, rx) = opened(&dir);
+    let querying = lock(&ws.inner.shared.index);
+    ws.save("lib.rs", "pub fn frobnicate() {}\n").unwrap();
+    assert_eq!(ws.read("lib.rs").unwrap(), "pub fn frobnicate() {}\n");
+    drop(querying);
+    wait(&rx, |e| matches!(e, Event::IndexUpdated { .. }));
+    assert_eq!(ws.find_symbols("frobnicate", 5).len(), 1);
+}
+
+#[test]
+fn removing_a_large_folder_removes_it_in_batches() {
+    let files: Vec<String> = (0..REMOVE_COUNT).map(|n| format!("big/f{n}.md")).collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let dir = folder(&files);
+    let (ws, rx) = opened(&dir);
+    assert_eq!(
+        ws.index_state(),
+        IndexState::Ready {
+            files: REMOVE_COUNT,
+            lines: REMOVE_COUNT
+        }
+    );
+    std::fs::remove_dir_all(dir.path().join("big")).unwrap();
+    let (mut removed, mut reported) = (0, 0);
+    wait(&rx, |e| {
+        match e {
+            Event::IndexUpdated {
+                removed: n, tree, ..
+            } => {
+                assert!(*tree);
+                removed += n;
+            }
+            Event::FileChangedOnDisk(_) => reported += 1,
+            Event::SyncFinished(_) => {}
+        }
+        removed >= REMOVE_COUNT
+    });
+    assert_eq!(reported, REMOVE_COUNT);
+    assert_eq!(ws.index_state(), IndexState::Ready { files: 0, lines: 0 });
+}
+
+/// More than two batches of `watch::REMOVE_BATCH`.
+const REMOVE_COUNT: usize = 1200;
+
+#[test]
+fn files_outside_the_index_are_reported_without_being_read() {
+    let dir = folder(&["a.md"]);
+    std::fs::create_dir_all(dir.path().join(".tasnote")).unwrap();
+    std::fs::write(
+        dir.path().join(".tasnote/config.toml"),
+        "[index]\nexclude = [\"vendor/\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("vendor")).unwrap();
+    let (ws, rx) = opened(&dir);
+    std::fs::write(dir.path().join("data.json"), "{}\n").unwrap();
+    std::fs::write(dir.path().join("vendor/v.md"), "v\n").unwrap();
+    std::fs::write(dir.path().join("b.md"), "b\n").unwrap();
+    let mut wanted = HashSet::from(["data.json", "vendor/v.md", "b.md"]);
+    let mut tree = false;
+    wait(&rx, |e| {
+        match e {
+            Event::FileChangedOnDisk(p) => {
+                wanted.remove(p.as_str());
+            }
+            Event::IndexUpdated { tree: t, .. } => tree |= t,
+            Event::SyncFinished(_) => {}
+        }
+        wanted.is_empty() && tree
+    });
+    let seen = lock(&ws.inner.shared.seen);
+    assert!(seen.contains_key("b.md"));
+    assert!(!seen.contains_key("data.json"));
+    assert!(!seen.contains_key("vendor/v.md"));
+}
+
+#[test]
+fn only_new_or_gone_paths_mark_the_tree_out_of_date() {
+    let dir = folder(&["a.md"]);
+    let (ws, rx) = opened(&dir);
+    ws.save("a.md", "# saved\n").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(dir.path().join("b.md"), "b\n").unwrap();
+    wait(&rx, |e| {
+        assert!(
+            !matches!(e, Event::IndexUpdated { tree: true, .. }),
+            "{e:?}"
+        );
+        matches!(e, Event::FileChangedOnDisk(p) if p == "b.md")
+    });
+    wait(&rx, |e| matches!(e, Event::IndexUpdated { tree: true, .. }));
+}
+
+#[test]
+fn lost_events_during_a_build_rescan_once_after_it() {
+    let dir = folder(&["a.rs"]);
+    let ws = paused(&dir);
+    let shared = Arc::clone(&ws.inner.shared);
+    let (run, waiting) = shared.control.run();
+    assert!(!waiting);
+    indexing::rescan(&shared);
+    indexing::rescan(&shared);
+    // The build goes on; one rescan waits for it.
+    assert_eq!(shared.control.run(), (run, true));
+    ws.resume_indexing();
+    until(|| shared.control.run() == (run + 1, false) && !ws.index_state().is_partial());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(shared.control.run(), (run + 1, false));
+    assert_eq!(ws.quick_open("", 10), ["a.rs"]);
+    // Off stays off.
+    ws.cancel_indexing();
+    let (run, _) = shared.control.run();
+    indexing::rescan(&shared);
+    assert_eq!(shared.control.run(), (run, false));
+    assert_eq!(ws.index_state(), IndexState::Off);
+}
+
+#[test]
+fn a_crashed_build_ends_in_an_error() {
+    let dir = folder(&["a.rs"]);
+    let ws = paused(&dir);
+    let shared = Arc::clone(&ws.inner.shared);
+    let (run, _) = shared.control.run();
+    indexing::guarded(&shared, run, || panic!("a bug in the build"));
+    assert_eq!(
+        ws.index_state(),
+        IndexState::Error("index build crashed".into())
+    );
+    ws.reindex();
+    until(|| !ws.index_state().is_partial());
+    assert_eq!(ws.quick_open("", 10), ["a.rs"]);
 }
 
 /// `cargo test --release -p tas-workspace -- --ignored --nocapture scale`

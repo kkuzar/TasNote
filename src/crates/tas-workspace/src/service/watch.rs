@@ -56,7 +56,7 @@ fn run(shared: &Arc<Shared>, rx: &Receiver<notify::Result<notify::Event>>) {
         shared.control.update(|s| s.stale = 0);
         // The system dropped events: only a scan can tell what changed.
         if std::mem::take(&mut lost) {
-            indexing::start(shared);
+            indexing::rescan(shared);
         }
     }
 }
@@ -74,7 +74,12 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 struct Batch {
     indexed: usize,
     removed: usize,
+    /// A path appeared or went away.
+    tree: bool,
 }
+
+/// Files removed from the index per transaction; the locks are free between two of them.
+const REMOVE_BATCH: usize = 500;
 
 /// Indexes the given paths: changed, new or gone.
 pub(super) fn apply(shared: &Shared, paths: BTreeSet<String>) {
@@ -90,6 +95,8 @@ fn apply_events(shared: &Shared, paths: BTreeMap<String, bool>) {
     let mut batch = Batch::default();
     for (rel, arrived) in paths {
         let abs = shared.root.join(&rel);
+        // A path the app wrote or saw before is not new to the tree: own saves arrive by rename.
+        batch.tree |= arrived && !lock(&shared.seen).contains_key(&rel);
         if abs.is_dir() {
             // A folder that was moved in sends no events for its files.
             if !arrived || rules.excluded(&rel, true) {
@@ -110,15 +117,22 @@ fn apply_events(shared: &Shared, paths: BTreeMap<String, bool>) {
             removed(shared, &rel, &mut batch);
         }
     }
-    if batch.indexed + batch.removed > 0 {
+    if batch.indexed + batch.removed > 0 || batch.tree {
         let _ = shared.events.send(Event::IndexUpdated {
             indexed: batch.indexed,
             removed: batch.removed,
+            progress: false,
+            tree: batch.tree,
         });
     }
 }
 
 fn changed(shared: &Shared, config: &IndexConfig, rules: &mut Rules, rel: &str, batch: &mut Batch) {
+    // A file the index does not hold is not read: the UI compares it with its own copy.
+    if !config.enabled || !tas_index::is_indexable(rel) || rules.excluded(rel, false) {
+        let _ = shared.events.send(Event::FileChangedOnDisk(rel.to_owned()));
+        return;
+    }
     let path = shared.root.join(rel);
     // A file over the limit is not read: its size and time stand for its content.
     let Ok(meta) = std::fs::metadata(&path) else {
@@ -140,47 +154,56 @@ fn changed(shared: &Shared, config: &IndexConfig, rules: &mut Rules, rel: &str, 
     if old == Some(new) {
         return;
     }
-    let mut unchanged = false;
-    if config.enabled && tas_index::is_indexable(rel) && !rules.excluded(rel, false) {
-        let mut index = lock(&shared.index);
-        let result = match std::str::from_utf8(&bytes) {
-            Ok(text) if small => index.update_file(rel, text),
-            _ => index.remove_file(rel).map(|()| true),
-        };
-        match result {
-            Ok(true) => batch.indexed += 1,
-            Ok(false) => unchanged = true,
-            Err(e) => eprintln!("tasnote: cannot index {rel}: {e:#}"),
+    let result = match std::str::from_utf8(&bytes) {
+        Ok(text) if small => lock(&shared.index).update_file(rel, text),
+        _ => lock(&shared.index).remove_file(rel).map(|()| true),
+    };
+    let unchanged = match result {
+        Ok(true) => {
+            batch.indexed += 1;
+            false
         }
-    }
+        Ok(false) => true,
+        Err(e) => {
+            eprintln!("tasnote: cannot index {rel}: {e:#}");
+            false
+        }
+    };
     // A first sighting with the indexed content is an old or metadata-only event.
     if old.is_some() || !unchanged {
         let _ = shared.events.send(Event::FileChangedOnDisk(rel.to_owned()));
     }
 }
 
-/// A file or a whole folder is gone.
+/// A file or a whole folder is gone. Removes in batches, so a save or a query waits for one
+/// batch at most.
 fn removed(shared: &Shared, rel: &str, batch: &mut Batch) {
+    batch.tree = true;
     let prefix = format!("{rel}/");
-    let _writing = lock(&shared.writer);
-    let mut index = lock(&shared.index);
-    let mut gone: BTreeSet<String> = index
+    let mut gone: BTreeSet<String> = lock(&shared.index)
         .paths_under(rel)
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let mut seen = lock(&shared.seen);
-    gone.extend(
-        seen.keys()
-            .filter(|f| *f == rel || f.starts_with(&prefix))
-            .cloned(),
-    );
-    for path in gone {
-        seen.remove(&path);
-        match index.remove_file(&path) {
-            Ok(()) => batch.removed += 1,
-            Err(e) => eprintln!("tasnote: cannot remove {path}: {e:#}"),
+    lock(&shared.seen).retain(|f, _| {
+        let inside = f == rel || f.starts_with(&prefix);
+        if inside {
+            gone.insert(f.clone());
         }
+        !inside
+    });
+    let gone: Vec<String> = gone.into_iter().collect();
+    for chunk in gone.chunks(REMOVE_BATCH) {
+        let _writing = lock(&shared.writer);
+        match lock(&shared.index).remove_files(chunk) {
+            Ok(()) => batch.removed += chunk.len(),
+            Err(e) => eprintln!(
+                "tasnote: cannot remove {} files under {rel}: {e:#}",
+                chunk.len()
+            ),
+        }
+    }
+    for path in gone {
         let _ = shared.events.send(Event::FileChangedOnDisk(path));
     }
 }

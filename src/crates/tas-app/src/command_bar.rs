@@ -2,7 +2,7 @@
 //! The Stack list (⌘E) and a list of definitions (F12) use the same overlay. Queries run on the
 //! background executor; the newest wins.
 
-use crate::app::{Ws, lock};
+use crate::app::Ws;
 use crate::*;
 use gpui::{
     Action, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -343,7 +343,6 @@ fn run_query(ws: &Ws, text: &str) -> Results {
     if let Some(results) = local(jump) {
         return results;
     }
-    let ws = lock(ws);
     let mut results = match jump {
         Jump::Files(query) => Results::group(
             "FILES",

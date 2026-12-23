@@ -12,7 +12,7 @@ use gpui::{Context, Window};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tas_workspace::{Config, Credentials, SyncSummary};
+use tas_workspace::{Credentials, SyncSummary};
 
 pub const SERVICE: &str = "TasNote";
 
@@ -190,10 +190,11 @@ pub fn refresh_sync(app: &mut TasApp, window: &mut Window, cx: &mut Context<TasA
     .detach();
 }
 
+/// Writes `edit` into the config as it is now, not into the copy the window opened with.
 pub fn save_settings(
     app: &mut TasApp,
     root: PathBuf,
-    config: Config,
+    edit: settings::SyncEdit,
     secrets: Secrets,
     window: &mut Window,
     cx: &mut Context<TasApp>,
@@ -202,6 +203,8 @@ pub fn save_settings(
         window,
         cx,
         move |ws| {
+            let mut config = ws.config();
+            edit.apply(&mut config);
             ws.set_config(config)?;
             keychain::store(&root, &secrets)
         },

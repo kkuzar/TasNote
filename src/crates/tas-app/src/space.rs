@@ -1,7 +1,7 @@
 //! What one window shows: a Folder, a Vault or one File, and where its documents are read and
 //! written.
 
-use crate::app::{Ws, lock};
+use crate::app::Ws;
 use std::path::{Path, PathBuf};
 
 /// The kind on the SpaceChip.
@@ -35,21 +35,21 @@ pub enum Store {
 impl Store {
     pub fn read(&self, rel: &str) -> anyhow::Result<String> {
         match self {
-            Self::Workspace(ws) => lock(ws).read(rel),
+            Self::Workspace(ws) => ws.read(rel),
             Self::File(dir) => Ok(std::fs::read_to_string(dir.join(rel))?),
         }
     }
 
     pub fn save(&self, rel: &str, text: &str) -> anyhow::Result<()> {
         match self {
-            Self::Workspace(ws) => lock(ws).save(rel, text),
+            Self::Workspace(ws) => ws.save(rel, text),
             Self::File(dir) => Ok(write_file(&dir.join(rel), text)?),
         }
     }
 
     pub fn exists(&self, rel: &str) -> bool {
         match self {
-            Self::Workspace(ws) => lock(ws).abs(rel).exists(),
+            Self::Workspace(ws) => ws.abs(rel).exists(),
             Self::File(dir) => dir.join(rel).exists(),
         }
     }

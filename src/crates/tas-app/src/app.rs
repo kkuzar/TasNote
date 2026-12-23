@@ -30,17 +30,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use tas_doc::Document;
 use tas_workspace::{DirEntry, Event, IndexState, Mode, Workspace};
 
-/// The workspace, shared with background tasks. Queries lock it for a few milliseconds.
-pub type Ws = Arc<Mutex<Workspace>>;
-
-pub fn lock(ws: &Ws) -> MutexGuard<'_, Workspace> {
-    ws.lock().unwrap_or_else(PoisonError::into_inner)
-}
+/// The workspace, shared with background tasks. It locks inside, per call: a save or a read
+/// never waits for a slow query.
+pub type Ws = Arc<Workspace>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -153,6 +150,8 @@ pub struct TasApp {
     pub notices: NoticeLog,
     pub log_open: bool,
     pub prompt: Option<PromptStrip>,
+    /// Dirty documents that changed on disk while another PromptStrip was open.
+    pending_disk: Vec<String>,
     pub meters: Vec<TaskMeter>,
     pub sync_state: SyncState,
     pub index_state: IndexState,
@@ -214,6 +213,7 @@ impl TasApp {
             notices: NoticeLog::default(),
             log_open: false,
             prompt: None,
+            pending_disk: Vec::new(),
             meters: Vec::new(),
             sync_state: SyncState::Off,
             index_state: IndexState::Off,
@@ -280,10 +280,7 @@ impl TasApp {
             return Task::ready(());
         };
         cx.spawn_in(window, async move |this, cx| {
-            let value = cx
-                .background_executor()
-                .spawn(async move { f(&lock(&ws)) })
-                .await;
+            let value = cx.background_executor().spawn(async move { f(&ws) }).await;
             this.update_in(cx, |this, window, cx| then(this, value, window, cx))
                 .ok();
         })
@@ -352,6 +349,10 @@ impl TasApp {
             let _ = prompt.answer.send(choice);
             self.focus_page(window, cx);
             cx.notify();
+            // Asks about the next waiting change, if the document still differs from the disk.
+            for path in std::mem::take(&mut self.pending_disk) {
+                self.disk_changed(&path, window, cx);
+            }
         }
     }
 
@@ -404,6 +405,7 @@ impl TasApp {
         self.peek = None;
         self.index_menu = false;
         self.prompt = None;
+        self.pending_disk.clear();
         self.meters.clear();
         self.sync_state = SyncState::Off;
         self.index_state = IndexState::Off;
@@ -440,7 +442,7 @@ impl TasApp {
         cx: &mut Context<Self>,
     ) {
         self.opening = false;
-        let mut ws = match opened {
+        let ws = match opened {
             Ok(ws) => ws,
             Err(err) => {
                 self.notify_error(format!("Cannot open {}: {err:#}", root.display()), cx);
@@ -462,7 +464,7 @@ impl TasApp {
             },
             cx,
         );
-        let ws = Arc::new(Mutex::new(ws));
+        let ws = Arc::new(ws);
         self.ws = Some(ws.clone());
         if self.command_bar_open {
             let ws = ws.clone();
@@ -593,7 +595,7 @@ impl TasApp {
                 {
                     let state = cx
                         .background_executor()
-                        .spawn(async move { lock(&ws).index_state() })
+                        .spawn(async move { ws.index_state() })
                         .await;
                     if this
                         .update(cx, |this, cx| this.set_index_state(state, cx))
@@ -619,9 +621,14 @@ impl TasApp {
 
     fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::IndexUpdated { .. } => {
-                self.refresh_tree(window, cx);
-                self.refresh_panels(window, cx);
+            // A build's progress shows in the TaskMeter only: the panels wait for its end.
+            Event::IndexUpdated { progress, tree, .. } => {
+                if tree {
+                    self.refresh_tree(window, cx);
+                }
+                if !progress {
+                    self.refresh_panels(window, cx);
+                }
                 cx.notify();
             }
             Event::FileChangedOnDisk(path) => self.disk_changed(&path, window, cx),
@@ -1118,9 +1125,15 @@ impl TasApp {
             if entry.dirty {
                 let changed = on_disk != Some(*known);
                 drop(known);
-                // An open question stays; saving checks the disk again.
-                if changed && this.prompt.is_none() {
-                    this.ask_changed_on_disk(path, window, cx);
+                let asking = this.prompt.as_ref().map(|p| p.path.as_deref());
+                match dirty_disk_change(changed, asking, &path) {
+                    DirtyChange::Ask => this.ask_changed_on_disk(path, window, cx),
+                    DirtyChange::Queue => {
+                        if !this.pending_disk.contains(&path) {
+                            this.pending_disk.push(path);
+                        }
+                    }
+                    DirtyChange::Ignore => {}
                 }
                 return;
             }
@@ -1675,6 +1688,26 @@ fn folder_name(root: &Path) -> SharedString {
         .into()
 }
 
+/// What to do when a dirty document's file changed on disk.
+#[derive(Debug, PartialEq, Eq)]
+enum DirtyChange {
+    Ask,
+    /// Ask when the open PromptStrip is answered.
+    Queue,
+    Ignore,
+}
+
+/// `asking`: the path of the open PromptStrip's document, if a strip is open. A strip about this
+/// document stays: saving checks the disk again.
+fn dirty_disk_change(changed: bool, asking: Option<Option<&str>>, path: &str) -> DirtyChange {
+    match asking {
+        _ if !changed => DirtyChange::Ignore,
+        None => DirtyChange::Ask,
+        Some(Some(other)) if other == path => DirtyChange::Ignore,
+        Some(_) => DirtyChange::Queue,
+    }
+}
+
 /// Seconds since the Unix epoch: keeps "Untitled" note names unique.
 fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -1685,6 +1718,17 @@ fn unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_change_waits_for_another_open_question() {
+        use DirtyChange::*;
+        assert_eq!(dirty_disk_change(true, None, "a.md"), Ask);
+        assert_eq!(dirty_disk_change(false, None, "a.md"), Ignore);
+        assert_eq!(dirty_disk_change(true, Some(Some("b.md")), "a.md"), Queue);
+        assert_eq!(dirty_disk_change(true, Some(None), "a.md"), Queue);
+        assert_eq!(dirty_disk_change(true, Some(Some("a.md")), "a.md"), Ignore);
+        assert_eq!(dirty_disk_change(false, Some(Some("b.md")), "a.md"), Ignore);
+    }
 
     #[test]
     fn state_roundtrip() {

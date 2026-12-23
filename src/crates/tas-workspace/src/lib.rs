@@ -80,7 +80,7 @@ pub struct IndexConfig {
     pub enabled: bool,
     /// Larger files are listed but not indexed.
     pub max_file_bytes: u64,
-    /// Gitignore-style patterns left out of the index and of [`Workspace::list_dir`].
+    /// Gitignore-style patterns left out of the index. The Files view still lists them.
     pub exclude: Vec<String>,
 }
 
@@ -115,10 +115,14 @@ pub struct Config {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The file tree or the index changed (after a scan or a file event).
+    /// The index changed (after a scan or a file event).
     IndexUpdated {
         indexed: usize,
         removed: usize,
+        /// A report of a build that goes on; the build's last event has `false`.
+        progress: bool,
+        /// Files or folders may have appeared or gone: the tree is out of date.
+        tree: bool,
     },
     /// A file changed on disk, outside the app.
     FileChangedOnDisk(String),
@@ -132,6 +136,8 @@ pub struct SyncSummary {
     pub conflicts: Vec<String>,
 }
 
+/// Every method takes `&self` and locks only what it needs, so an `Arc<Workspace>` serves the
+/// UI and background tasks at once: a save or a read never waits for a query.
 pub struct Workspace {
     inner: service::Service,
 }
@@ -151,8 +157,8 @@ impl Workspace {
         self.inner.mode()
     }
 
-    /// The receiver of background events. Call once; the UI polls it.
-    pub fn events(&mut self) -> Option<Receiver<Event>> {
+    /// The receiver of background events. The first call gets it; the UI polls it.
+    pub fn events(&self) -> Option<Receiver<Event>> {
         self.inner.take_events()
     }
 
@@ -162,7 +168,9 @@ impl Workspace {
     }
 
     /// The children of one folder (`""` is the root), folders first, then by name. Reads only
-    /// that folder; leaves out what the ignore files and `index.exclude` leave out.
+    /// that folder. Never lists `.git`, `.tasnote`, `.DS_Store`, `target` and `node_modules`.
+    /// In IDE mode (a Folder) leaves out what the ignore files leave out; in notebook mode (a
+    /// Vault) lists all other files. `index.exclude` does not apply.
     pub fn list_dir(&self, dir: &str) -> anyhow::Result<Vec<DirEntry>> {
         self.inner.list_dir(dir)
     }
@@ -198,7 +206,8 @@ impl Workspace {
         self.inner.read(rel_path)
     }
 
-    /// Writes the file and updates the index for it before returning.
+    /// Writes the file. Updates the index for it before returning, or soon after when a scan
+    /// or a query holds the index.
     pub fn save(&self, rel_path: &str, content: &str) -> anyhow::Result<()> {
         self.inner.save(rel_path, content)
     }

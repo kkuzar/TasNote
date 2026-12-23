@@ -40,12 +40,21 @@ pub(crate) struct Service {
     mode: Mode,
     device: String,
     config: Mutex<Config>,
-    receiver: Option<Receiver<Event>>,
+    receiver: Mutex<Option<Receiver<Event>>>,
     _watcher: Option<notify::RecommendedWatcher>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The guard if nobody holds the lock.
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 fn hash(content: &[u8]) -> u64 {
@@ -348,13 +357,13 @@ fn external_command(
 }
 
 /// The file is saved already, so an index problem must not look like a lost save.
-fn index_saved(shared: &Shared, rel: &str, content: &str) {
+fn index_saved(shared: &Shared, index: &mut Index, rel: &str, content: &str) {
     let config = lock(&shared.index_config).clone();
     if !config.enabled || tas_index::Rules::new(&shared.root, &config.exclude).excluded(rel, false)
     {
         return;
     }
-    if let Err(e) = lock(&shared.index).update_file(rel, content) {
+    if let Err(e) = index.update_file(rel, content) {
         eprintln!("tasnote: cannot index {rel}: {e:#}");
     }
 }
@@ -385,7 +394,7 @@ fn run_sync(
     watch::apply(shared, changed);
     // Conflicts leave new copies behind.
     if !report.conflicts.is_empty() {
-        indexing::start(shared);
+        indexing::rescan(shared);
     }
     Ok(SyncSummary {
         uploaded: report.uploaded.len(),
@@ -438,7 +447,7 @@ impl Service {
             shared,
             device,
             config: Mutex::new(config),
-            receiver: Some(receiver),
+            receiver: Mutex::new(Some(receiver)),
             _watcher: watcher,
         })
     }
@@ -451,8 +460,8 @@ impl Service {
         self.mode
     }
 
-    pub(crate) fn take_events(&mut self) -> Option<Receiver<Event>> {
-        self.receiver.take()
+    pub(crate) fn take_events(&self) -> Option<Receiver<Event>> {
+        lock(&self.receiver).take()
     }
 
     pub(crate) fn tree(&self, expanded: &HashSet<String>) -> Vec<TreeEntry> {
@@ -468,9 +477,14 @@ impl Service {
             resolve(self.root(), dir)?
         };
         ensure!(abs.is_dir(), "not a folder: {dir:?}");
-        let exclude = lock(&self.shared.index_config).exclude.clone();
-        let mut out: Vec<DirEntry> = tas_index::walker(self.root(), &abs, &exclude)
-            .max_depth(Some(1))
+        // A Folder (IDE mode) follows its ignore files; a Vault shows every file. The
+        // `index.exclude` patterns are for the index only.
+        let mut walk = ignore::WalkBuilder::new(&abs);
+        walk.max_depth(Some(1)).hidden(false).require_git(false);
+        if self.mode == Mode::Notebook {
+            walk.standard_filters(false);
+        }
+        let mut out: Vec<DirEntry> = walk
             .build()
             .filter_map(Result::ok)
             .filter(|e| e.depth() == 1)
@@ -527,19 +541,23 @@ impl Service {
         // Recorded before the write, so the watcher cannot see the file first.
         lock(&self.shared.seen).insert(rel.to_owned(), hash(content.as_bytes()));
         write_atomic(&path, content.as_bytes()).with_context(|| format!("cannot save {rel}"))?;
-        match self.shared.writer.try_lock() {
-            Ok(_writing) => index_saved(&self.shared, rel, content),
-            // A scan is writing. Do not stop the UI: index what is on disk after the scan.
-            Err(_) => {
+        let free = try_lock(&self.shared.writer)
+            .and_then(|writing| Some((writing, try_lock(&self.shared.index)?)));
+        match free {
+            Some((_writing, mut index)) => index_saved(&self.shared, &mut index, rel, content),
+            // A scan writes or a query runs. Do not stop the UI: index what is on disk later.
+            None => {
                 let shared = Arc::clone(&self.shared);
                 let rel = rel.to_owned();
                 std::thread::spawn(move || {
                     let _writing = lock(&shared.writer);
                     if let Ok(content) = std::fs::read_to_string(shared.root.join(&rel)) {
-                        index_saved(&shared, &rel, &content);
+                        index_saved(&shared, &mut lock(&shared.index), &rel, &content);
                         let _ = shared.events.send(Event::IndexUpdated {
                             indexed: 1,
                             removed: 0,
+                            progress: false,
+                            tree: false,
                         });
                     }
                 });

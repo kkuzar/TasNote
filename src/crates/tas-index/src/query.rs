@@ -1,13 +1,15 @@
 //! Read queries.
 use crate::store::{Site, candidates, file_id, imports, score, shared_dirs};
 use crate::*;
-use rusqlite::{Params, Row, params};
+use rusqlite::{OptionalExtension, Params, Row, params};
 use std::collections::{BTreeSet, HashMap};
 
 const PREVIEW: usize = 160;
 /// The most definitions and usages one query returns.
 pub(crate) const DEFINITIONS: i64 = 1000;
 const USAGES: i64 = 5000;
+/// The most symbols one symbol search sorts.
+const CANDIDATES: i64 = 5000;
 /// Up to this many files a file search ranks every path.
 const RANK_ALL: usize = 20_000;
 
@@ -153,91 +155,110 @@ fn subsequence(query: &str) -> String {
         .collect()
 }
 
-/// Link target resolution over all indexed files.
-struct Paths {
-    exact: BTreeSet<String>,
-    lower: HashMap<String, String>,
-    /// Lower-case file stem of notes → paths.
-    stems: HashMap<String, Vec<String>>,
-}
+/// Link target resolution through the path and name indexes: no query loads all paths.
+struct Paths<'a>(&'a Index);
 
 fn stem(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
     file.rsplit_once('.').map_or(file, |(s, _)| s)
 }
 
-impl Paths {
-    fn load(i: &Index) -> anyhow::Result<Self> {
-        let mut paths = Self {
-            exact: BTreeSet::new(),
-            lower: HashMap::new(),
-            stems: HashMap::new(),
-        };
-        for (path, note) in rows(i, "SELECT path, note FROM files ORDER BY path", [], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-        })? {
-            if note {
-                paths
-                    .stems
-                    .entry(stem(&path).to_lowercase())
-                    .or_default()
-                    .push(path.clone());
+/// The path a Markdown link in the note `src` names; `None` for URLs and `sym:` links.
+fn joined(src: &str, target: &str) -> Option<String> {
+    let target = target.split(['#', '?']).next()?.replace("%20", " ");
+    // A `:` before any `/` is a URL scheme.
+    if target.is_empty() || target.split('/').next()?.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = match target.starts_with('/') {
+        true => Vec::new(),
+        false => src.split('/').collect(),
+    };
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
             }
-            paths.lower.insert(path.to_lowercase(), path.clone());
-            paths.exact.insert(path);
+            _ => parts.push(part),
         }
-        Ok(paths)
+    }
+    Some(parts.join("/"))
+}
+
+impl Paths<'_> {
+    fn exact(&self, path: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .0
+            .db
+            .prepare_cached("SELECT path FROM files WHERE path = ?")?
+            .query_row([path], |r| r.get(0))
+            .optional()?)
     }
 
-    fn wiki(&self, target: &str) -> Option<&str> {
-        let target = target.split(['#', '|']).next()?.trim();
+    /// Paths of files with this lower-case name, sorted.
+    fn named(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        rows(
+            self.0,
+            "SELECT path FROM files WHERE name = ? ORDER BY path",
+            [name],
+            |r| r.get(0),
+        )
+    }
+
+    fn wiki(&self, target: &str) -> anyhow::Result<Option<String>> {
+        let target = target.split(['#', '|']).next().unwrap_or("").trim();
         if target.is_empty() {
-            return None;
+            return Ok(None);
         }
         let tries = ["", ".md", ".markdown", ".adoc", ".asciidoc"].map(|e| format!("{target}{e}"));
-        if let Some(p) = tries.iter().find_map(|t| self.exact.get(t)) {
-            return Some(p);
+        for t in &tries {
+            if let Some(p) = self.exact(t)? {
+                return Ok(Some(p));
+            }
         }
-        if let Some(p) = tries.iter().find_map(|t| self.lower.get(&t.to_lowercase())) {
-            return Some(p);
+        for t in &tries {
+            let lower = t.to_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            // Of paths that differ only in case, the last one.
+            if let Some(p) = self
+                .named(name)?
+                .into_iter()
+                .rfind(|p| p.to_lowercase() == lower)
+            {
+                return Ok(Some(p));
+            }
         }
-        // By name: `note`, or `folder/note` as the end of a path.
+        // By name: `note`, or `folder/note` as the end of a path. The name index has the notes
+        // whose file name is the stem and a dot.
         let wanted = target.to_lowercase();
-        let name = wanted.rsplit('/').next()?;
-        let mut hits = self.stems.get(name)?.iter().filter(|p| {
+        let name = wanted.rsplit('/').next().unwrap_or(&wanted);
+        let notes = rows(
+            self.0,
+            "SELECT path FROM files WHERE note AND name >= ?1 || '.' AND name < ?1 || '/'
+             ORDER BY path",
+            [name],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut hits = notes.into_iter().filter(|p| {
             let p = p.to_lowercase();
             let bare = p.rsplit_once('.').map_or(p.as_str(), |(b, _)| b);
-            bare == wanted || bare.ends_with(&format!("/{wanted}"))
+            stem(&p) == name && (bare == wanted || bare.ends_with(&format!("/{wanted}")))
         });
-        let first = hits.next()?;
-        hits.next().is_none().then_some(first)
+        let first = hits.next();
+        Ok(first.filter(|_| hits.next().is_none()))
     }
 
     /// The file a link in the note `src` points to; `None` for URLs, `sym:` links and missing files.
-    fn link(&self, src: &str, target: &str, wiki: bool) -> Option<&str> {
+    fn link(&self, src: &str, target: &str, wiki: bool) -> anyhow::Result<Option<String>> {
         if wiki {
             return self.wiki(target);
         }
-        let target = target.split(['#', '?']).next()?.replace("%20", " ");
-        // A `:` before any `/` is a URL scheme.
-        if target.is_empty() || target.split('/').next()?.contains(':') {
-            return None;
+        match joined(src, target) {
+            Some(path) => self.exact(&path),
+            None => Ok(None),
         }
-        let mut parts: Vec<&str> = match target.starts_with('/') {
-            true => Vec::new(),
-            false => src.split('/').collect(),
-        };
-        parts.pop();
-        for part in target.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    parts.pop()?;
-                }
-                _ => parts.push(part),
-            }
-        }
-        self.exact.get(&parts.join("/")).map(String::as_str)
     }
 }
 
@@ -247,12 +268,15 @@ struct LinkRow {
     wiki: bool,
 }
 
-fn links(i: &Index) -> anyhow::Result<Vec<LinkRow>> {
+/// All links, or those whose target has `naming` (ASCII lower case) in it.
+fn links(i: &Index, naming: Option<&str>) -> anyhow::Result<Vec<LinkRow>> {
     rows(
         i,
         "SELECT f.path, l.start, l.end, l.line, l.target, l.wiki FROM links l
-         JOIN files f ON f.id = l.src ORDER BY f.path, l.start",
-        [],
+         JOIN files f ON f.id = l.src
+         WHERE ?1 IS NULL OR instr(replace(lower(l.target), '%20', ' '), ?1) > 0
+         ORDER BY f.path, l.start",
+        [naming],
         |r| {
             Ok(LinkRow {
                 place: place(r)?,
@@ -264,35 +288,38 @@ fn links(i: &Index) -> anyhow::Result<Vec<LinkRow>> {
 }
 
 pub(crate) fn backlinks(i: &Index, path: &str) -> anyhow::Result<Vec<Location>> {
-    let links = links(i)?;
-    // A code folder has no links: do not load a million paths to find that out.
-    if links.is_empty() {
-        return Ok(Vec::new());
-    }
-    let paths = Paths::load(i)?;
+    // A link that points to the file names its stem: only those links are resolved.
+    let key = stem(path).to_lowercase();
+    let naming = key.is_ascii().then_some(key.as_str());
+    let paths = Paths(i);
     let mut disk = Disk::new(i);
-    Ok(links
-        .into_iter()
-        .filter(|l| l.place.0 != path && paths.link(&l.place.0, &l.target, l.wiki) == Some(path))
-        .map(|l| disk.location(l.place, 1.0))
-        .collect())
+    let mut found = Vec::new();
+    for l in links(i, naming)? {
+        let names = l.target.to_lowercase().replace("%20", " ").contains(&key);
+        if names
+            && l.place.0 != path
+            && paths.link(&l.place.0, &l.target, l.wiki)?.as_deref() == Some(path)
+        {
+            found.push(disk.location(l.place, 1.0));
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn resolve_wiki(i: &Index, target: &str) -> anyhow::Result<Option<String>> {
-    Ok(Paths::load(i)?.wiki(target).map(str::to_owned))
+    Paths(i).wiki(target)
 }
 
 pub(crate) fn graph(i: &Index) -> anyhow::Result<Vec<Edge>> {
-    let paths = Paths::load(i)?;
+    let paths = Paths(i);
     let mut edges = BTreeSet::new();
-    for l in links(i)? {
+    for l in links(i, None)? {
         let from = l.place.0;
         let to = match l.target.starts_with("sym:") {
-            true => Some(l.target.as_str()),
-            false => paths.link(&from, &l.target, l.wiki),
+            true => Some(l.target),
+            false => paths.link(&from, &l.target, l.wiki)?,
         };
         if let Some(to) = to.filter(|to| *to != from) {
-            let to = to.to_owned();
             edges.insert((from, to));
         }
     }
@@ -362,7 +389,10 @@ pub(crate) fn find_symbols(i: &Index, query: &str, limit: usize) -> anyhow::Resu
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let matches = "s.id IN (SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH ?1)";
+    // At most CANDIDATES prefix matches are sorted (a one-letter prefix matches most symbols),
+    // and the exact name always.
+    let matches = "(s.id IN (SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH ?1 LIMIT ?4)
+         OR s.name = ?5)";
     let fts = prefixes(query);
     let mut found = rows(
         i,
@@ -372,20 +402,28 @@ pub(crate) fn find_symbols(i: &Index, query: &str, limit: usize) -> anyhow::Resu
                WHEN instr(lower(s.name), lower(?2)) = 1 THEN 1 ELSE 2 END,
              length(s.name), s.name, f.path LIMIT ?3"
         ),
-        params![fts, query, limit as i64],
+        params![fts, query, limit as i64, CANDIDATES, query],
         symbol,
     )?;
-    // The fallback reads every symbol: in a large index only when nothing else matched.
-    if found.len() < limit && (found.is_empty() || totals(i)?.0 <= RANK_ALL) {
-        // Subsequence fallback: `opidx` finds `open_index`.
+    // Subsequence fallback: `opidx` finds `open_index`. It reads every symbol: in a large
+    // index only when nothing else matched, never for one letter, and it sorts at most
+    // CANDIDATES rows.
+    let fallback = found.is_empty() || totals(i)?.0 <= RANK_ALL;
+    if found.len() < limit && fallback && query.chars().count() >= 2 {
         let pattern = subsequence(query);
         found.extend(rows(
             i,
             &format!(
-                "{SYMBOL} WHERE s.name LIKE ?2 ESCAPE '\\' AND NOT {matches}
-                 ORDER BY length(s.name), s.name, f.path LIMIT ?3"
+                "SELECT * FROM ({SYMBOL} WHERE s.name LIKE ?2 ESCAPE '\\' AND NOT {matches}
+                 LIMIT ?4) ORDER BY length(name), name, path LIMIT ?3"
             ),
-            params![fts, pattern, (limit - found.len()) as i64],
+            params![
+                fts,
+                pattern,
+                (limit - found.len()) as i64,
+                CANDIDATES,
+                query
+            ],
             symbol,
         )?);
     }
@@ -456,7 +494,7 @@ pub(crate) fn usages(i: &Index, name: &str) -> anyhow::Result<Vec<Location>> {
         .collect();
     // Note links of the form `sym:path::name`.
     found.extend(
-        links(i)?
+        links(i, Some("sym:"))?
             .into_iter()
             .filter(|l| {
                 l.target

@@ -38,13 +38,46 @@ impl Provider {
     }
 }
 
-/// "*.tmp, drafts/" as patterns.
+/// "*.tmp, drafts/" as patterns: split at line breaks and at commas outside braces, so a
+/// brace glob (`*.{png,jpg}`) stays one pattern.
 fn skip_patterns(text: &str) -> Vec<String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let (mut out, mut part, mut depth) = (Vec::new(), String::new(), 0usize);
+    for c in text.chars().chain(['\n']) {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if c == '\n' || (c == ',' && depth == 0) {
+            let pattern = part.trim();
+            if !pattern.is_empty() {
+                out.push(pattern.to_owned());
+            }
+            part.clear();
+            if c == '\n' {
+                depth = 0;
+            }
+        } else {
+            part.push(c);
+        }
+    }
+    out
+}
+
+/// What the Sync page sets. It goes on top of the config as it is at the save, so a change made
+/// elsewhere since the window opened stays.
+pub struct SyncEdit {
+    sync: BackendConfig,
+    interval: u32,
+    skip: Vec<String>,
+}
+
+impl SyncEdit {
+    pub fn apply(self, config: &mut Config) {
+        config.sync = Some(self.sync);
+        config.sync_interval_minutes = self.interval;
+        config.sync_exclude = self.skip;
+    }
 }
 
 /// Why the settings cannot be used yet.
@@ -75,7 +108,6 @@ struct Fields {
 /// The Vault whose settings are shown.
 struct Target {
     root: PathBuf,
-    base: Config,
     fields: Fields,
 }
 
@@ -197,7 +229,7 @@ impl SettingsWindow {
                     false,
                 ),
             };
-            Target { root, base, fields }
+            Target { root, fields }
         });
         Self {
             app,
@@ -292,11 +324,10 @@ impl SettingsWindow {
             return;
         };
         let interval = target.fields.interval.read(cx).value().trim().parse();
-        let config = Config {
-            sync: Some(backend),
-            sync_interval_minutes: interval.unwrap_or(0),
-            sync_exclude: skip_patterns(&target.fields.skip.read(cx).value()),
-            ..target.base.clone()
+        let edit = SyncEdit {
+            sync: backend,
+            interval: interval.unwrap_or(0),
+            skip: skip_patterns(&target.fields.skip.read(cx).value()),
         };
         let (app, root) = (self.app.clone(), target.root.clone());
         let saved = self.main.update(cx, |_, window, cx| {
@@ -305,7 +336,7 @@ impl SettingsWindow {
                 if app.root() != Some(root.as_path()) {
                     return false;
                 }
-                sync_ui::save_settings(app, root.clone(), config, secrets, window, cx);
+                sync_ui::save_settings(app, root.clone(), edit, secrets, window, cx);
                 true
             })
         });
@@ -547,9 +578,39 @@ mod tests {
     }
 
     #[test]
-    fn skip_paths_split_at_commas() {
+    fn skip_paths_split_at_commas_and_lines_but_not_in_braces() {
         assert_eq!(skip_patterns(" *.tmp, drafts/ ,,"), ["*.tmp", "drafts/"]);
         assert!(skip_patterns("  ").is_empty());
+        assert_eq!(
+            skip_patterns("*.{png,jpg}, src/{a,b}/x\nbuild/"),
+            ["*.{png,jpg}", "src/{a,b}/x", "build/"]
+        );
+        // A brace left open ends at the line.
+        assert_eq!(skip_patterns("a{b,c\nd,e"), ["a{b,c", "d", "e"]);
+        let patterns = vec!["*.{png,jpg}".to_owned(), "drafts/".to_owned()];
+        assert_eq!(skip_patterns(&patterns.join(", ")), patterns);
+    }
+
+    #[test]
+    fn saving_sync_settings_keeps_the_rest_of_the_current_config() {
+        let mut current = Config {
+            external_editor: Some("zed".into()),
+            sync_interval_minutes: 1,
+            ..Config::default()
+        };
+        current.index.exclude = vec!["vendor/".into()];
+        let edit = SyncEdit {
+            sync: s3("b", ""),
+            interval: 5,
+            skip: vec!["*.tmp".into()],
+        };
+        let mut merged = current.clone();
+        edit.apply(&mut merged);
+        assert_eq!(merged.sync, Some(s3("b", "")));
+        assert_eq!(merged.sync_interval_minutes, 5);
+        assert_eq!(merged.sync_exclude, ["*.tmp"]);
+        assert_eq!(merged.external_editor, current.external_editor);
+        assert_eq!(merged.index, current.index);
     }
 
     #[test]

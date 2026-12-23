@@ -149,11 +149,13 @@ pub fn is_indexable(path: &str) -> bool {
     kind_of(path).is_some()
 }
 
-/// The ignore rules for single paths, as the walk applies them. Keep it for one batch of changes:
-/// it caches the ignore files.
+/// The ignore rules for single paths, as the walk applies them: the ignore files of the folder
+/// and of all folders above it, `.git/info/exclude` of the root and the global gitignore. Close to the walk: there `.ignore` files go before `.gitignore`
+/// files of deeper folders. Keep it for one batch of changes: it caches the ignore files.
 pub struct Rules {
     root: PathBuf,
     exclude: Override,
+    global: Gitignore,
     ignores: HashMap<PathBuf, Gitignore>,
 }
 
@@ -162,6 +164,7 @@ impl Rules {
         Self {
             root: root.to_path_buf(),
             exclude: overrides(root, exclude),
+            global: GitignoreBuilder::new("").build_global().0,
             ignores: HashMap::new(),
         }
     }
@@ -177,8 +180,9 @@ impl Rules {
             {
                 return true;
             }
-            // The deepest ignore file that says something wins.
-            for dir in path.ancestors().skip(1).take(n + 1) {
+            // The deepest ignore file that says something wins; the global one comes last.
+            let mut decided = false;
+            for dir in path.ancestors().skip(1) {
                 let root = &self.root;
                 let rules = self.ignores.entry(dir.to_path_buf()).or_insert_with(|| {
                     let mut builder = GitignoreBuilder::new(dir);
@@ -194,8 +198,12 @@ impl Rules {
                     return true;
                 }
                 if found.is_whitelist() {
+                    decided = true;
                     break;
                 }
+            }
+            if !decided && self.global.matched(&path, is_dir).is_ignore() {
+                return true;
             }
         }
         false
@@ -430,7 +438,7 @@ pub(crate) fn update_file(i: &mut Index, path: &str, content: &str) -> anyhow::R
     }
     let binary = content.contains('\0');
     if content.len() as u64 > i.options.max_file_bytes || binary {
-        remove_file(i, path)?;
+        remove_files(i, &[path.to_owned()])?;
         return Ok(false);
     }
     let Some(file) = Prepared::new(path, content.to_owned()) else {
@@ -457,11 +465,13 @@ pub(crate) fn update_file(i: &mut Index, path: &str, content: &str) -> anyhow::R
     Ok(changed)
 }
 
-pub(crate) fn remove_file(i: &mut Index, path: &str) -> anyhow::Result<()> {
+pub(crate) fn remove_files(i: &mut Index, paths: &[String]) -> anyhow::Result<()> {
     let tx = i.db.transaction()?;
     let mut batch = Batch::default();
-    if let Some(id) = file_id(&tx, path)? {
-        delete(&tx, &mut batch, id)?;
+    for path in paths {
+        if let Some(id) = file_id(&tx, path)? {
+            delete(&tx, &mut batch, id)?;
+        }
     }
     fix_names(&tx, &batch, &mut Cache::default())?;
     tx.commit()?;

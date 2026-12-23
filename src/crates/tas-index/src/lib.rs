@@ -148,7 +148,12 @@ impl Index {
     }
 
     pub fn remove_file(&mut self, rel_path: &str) -> anyhow::Result<()> {
-        store::remove_file(self, rel_path)
+        store::remove_files(self, &[rel_path.to_owned()])
+    }
+
+    /// Removes the files in one transaction. Paths that are not indexed are skipped.
+    pub fn remove_files(&mut self, rel_paths: &[String]) -> anyhow::Result<()> {
+        store::remove_files(self, rel_paths)
     }
 
     /// All indexed file paths, sorted.
