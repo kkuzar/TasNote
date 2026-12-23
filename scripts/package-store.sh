@@ -16,10 +16,10 @@ esac
 
 app_identity=${STORE_APP_IDENTITY:-"3rd Party Mac Developer Application: Kuzar Kyzyrbek (B6NTZ99L69)"}
 installer_identity=${STORE_INSTALLER_IDENTITY:-"3rd Party Mac Developer Installer: Kuzar Kyzyrbek (B6NTZ99L69)"}
-expected_app_id=B6NTZ99L69.fi.kuzar.macos.app.tasnote
+expected_app_id=B6NTZ99L69.fi.kuzar.noterized.tasnote
 
 [[ -n "${STORE_PROFILE_PATH:-}" && -f "${STORE_PROFILE_PATH:-}" ]] ||
-	die "set STORE_PROFILE_PATH to the Mac App Store provisioning profile for fi.kuzar.macos.app.tasnote (docs/release.md)"
+	die "set STORE_PROFILE_PATH to the Mac App Store provisioning profile for fi.kuzar.noterized.tasnote (docs/release.md)"
 [[ -d "$DIST/TasNote.app" ]] || die "dist/TasNote.app is missing; run scripts/build-app.sh --release first"
 if [[ $validate == 1 ]]; then
 	: "${ASC_KEY_ID:?set ASC_KEY_ID}" "${ASC_ISSUER_ID:?set ASC_ISSUER_ID}"
@@ -37,6 +37,11 @@ app="$DIST/store/TasNote.app"
 rm -rf "$DIST/store" "$DIST/TasNote.pkg"
 mkdir -p "$DIST/store"
 ditto "$DIST/TasNote.app" "$app"
+# The App Store updates the app; Sparkle is not allowed there.
+rm -rf "$app/Contents/Frameworks/Sparkle.framework"
+for key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks; do
+	/usr/libexec/PlistBuddy -c "Delete :$key" "$app/Contents/Info.plist"
+done
 # An earlier notarization ticket does not belong in a store package.
 rm -f "$app/Contents/CodeResources"
 cp "$STORE_PROFILE_PATH" "$app/Contents/embedded.provisionprofile"
