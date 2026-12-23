@@ -157,6 +157,12 @@ impl Buffer {
         Self::open_with(path.as_ref(), index::CHECKPOINT, true)
     }
 
+    /// [`Buffer::open`] without the background line index, for a view that shows bytes only: a
+    /// 100 GB file is then read only where it is looked at. Line numbers stay estimates.
+    pub fn open_without_lines(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with(path.as_ref(), index::CHECKPOINT, false)
+    }
+
     fn open_with(path: &Path, chunk: u64, spawn: bool) -> io::Result<Self> {
         let file = File::open(path)?;
         let meta = file.metadata()?;
@@ -278,6 +284,11 @@ impl Buffer {
     /// Replaces `range` with `text`. Panics if `range` is out of `0..=len()`.
     pub fn replace(&mut self, range: Range<u64>, text: &str) {
         self.splice(range, text.as_bytes());
+    }
+
+    /// [`Buffer::replace`] with any bytes (for the byte view).
+    pub fn replace_bytes(&mut self, range: Range<u64>, bytes: &[u8]) {
+        self.splice(range, bytes);
     }
 
     /// Runs `f`; all its edits become one undo step. Nested calls join the outer step.
@@ -646,10 +657,17 @@ impl Buffer {
     /// On error or cancel (`ErrorKind::Interrupted`) the original file is untouched and the temp file
     /// is removed. After success the history and the add buffer are cleared.
     /// `progress` gets the bytes written so far. Owner, extended attributes and hard links are not kept.
-    pub fn save(&mut self, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> io::Result<()> {
+    pub fn save(&mut self, cancel: &AtomicBool, progress: impl FnMut(u64)) -> io::Result<()> {
         if !self.edited() {
             return Ok(());
         }
+        self.write_back(cancel, progress)?;
+        self.reload()
+    }
+
+    /// The first half of [`Buffer::save`]: writes the file and leaves the buffer as it is, so
+    /// other readers can use it meanwhile. Call [`Buffer::reload`] after it succeeds.
+    pub fn write_back(&self, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> io::Result<()> {
         let dir = match self.path.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
@@ -680,7 +698,11 @@ impl Buffer {
             .set_permissions(fs::metadata(&self.path)?.permissions())?;
         tmp.as_file().sync_all()?;
         tmp.persist(&self.path).map_err(|e| e.error)?;
-        File::open(&dir)?.sync_all()?;
+        File::open(&dir)?.sync_all()
+    }
+
+    /// Maps the file again and drops the edits and the history.
+    pub fn reload(&mut self) -> io::Result<()> {
         *self = Self::open_with(&self.path, self.index.chunk(), self.index.spawned())?;
         Ok(())
     }
