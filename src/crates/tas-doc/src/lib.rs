@@ -151,4 +151,5 @@ pub fn parse(source: &str, format: Format) -> Document {
 }
 
 mod asciidoc;
+mod common;
 mod markdown;

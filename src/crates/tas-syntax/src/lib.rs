@@ -133,25 +133,11 @@ pub fn extract(lang: Lang, source: &str) -> FileSymbols {
 
 /// Identifier-like words of `source` (for the word index): `[A-Za-z_][A-Za-z0-9_]*`, length ≥ 2, deduplicated.
 pub fn words(source: &str) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut start = None;
-    for (i, c) in source
-        .char_indices()
-        .chain(std::iter::once((source.len(), ' ')))
-    {
-        let ident = c == '_' || c.is_ascii_alphanumeric();
-        match (start, ident) {
-            (None, true) if !c.is_ascii_digit() => start = Some(i),
-            (Some(s), false) => {
-                if i - s >= 2 {
-                    seen.insert(&source[s..i]);
-                }
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    seen.into_iter().map(String::from).collect()
+    let set: std::collections::BTreeSet<&str> = source
+        .split(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2 && !w.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    set.into_iter().map(String::from).collect()
 }
 
 mod tags;
