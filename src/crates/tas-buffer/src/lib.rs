@@ -6,7 +6,8 @@
 //!   [`Buffer::line_of`] estimates and says so ([`LinePos::exact`]).
 //! - The UI reads only the visible window with [`Buffer::lines_at`]. Long lines come capped.
 //! - [`Buffer::find`] streams over the edited view in [`FIND_CHUNK`] steps and can be canceled.
-//! - [`Buffer::save`] writes a temp file, fsyncs it and renames it over the original.
+//! - [`Buffer::save`] writes a temp file, fsyncs it and renames it over the original;
+//!   [`Buffer::write_to`] does the same for another file (Save As).
 //!
 //! # Undo memory rule
 //! One undo step keeps only the pieces it replaced (32 bytes each), not text: inserted text lives once
@@ -18,8 +19,8 @@
 //! # Contract with the UI
 //! The mapping is shared with the file. If another process truncates or rewrites the file in place,
 //! reads can return new bytes or crash the process (SIGBUS). The UI must poll
-//! [`Buffer::changed_on_disk`] (for example on focus and before save) and lock the buffer when it
-//! returns true. Lines split on `\n`; a `\r` before it is not part of the line text.
+//! [`Buffer::disk_change`] (for example on focus and before save) and lock the buffer when it
+//! returns a change; after [`DiskChange::InPlace`] it must not read the buffer again, only reload. Lines split on `\n`; a `\r` before it is not part of the line text.
 #![warn(missing_docs)]
 
 mod find;
@@ -29,7 +30,7 @@ mod sys;
 #[cfg(test)]
 mod tests;
 
-pub use find::{FIND_CHUNK, MAX_MATCH_LEN, Query};
+pub use find::{FIND_CHUNK, MAX_MATCH_LEN, MAX_REPLACE, Query, Replaced};
 pub use sniff::{Encoding, Kind, LineEnding, SNIFF_LEN, sniff};
 
 use index::LineIndex;
@@ -102,6 +103,38 @@ impl FileId {
             dev: meta.dev(),
             ino: meta.ino(),
         }
+    }
+}
+
+/// How the file on disk changed since it was mapped; see [`Buffer::disk_change`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskChange {
+    /// Another file took the path (new inode, for example a save by rename). The mapping still
+    /// shows the old file, so it stays safe to read and to save over the new one.
+    Replaced,
+    /// The mapped file itself was written or truncated: the mapping can show new bytes or fault.
+    /// Do not read the buffer any more; only reload it.
+    InPlace,
+    /// Nothing is at the path any more.
+    Gone,
+}
+
+/// `path` with symbolic links resolved, so a rename replaces the file and not the link.
+/// A path that does not exist yet resolves its directory.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(p) => Ok(p),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let name = path
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+            let dir = match path.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d,
+                _ => Path::new("."),
+            };
+            Ok(fs::canonicalize(dir)?.join(name))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -587,7 +620,9 @@ impl Buffer {
         out
     }
 
-    /// Start of the line that contains `offset`.
+    /// Start of the line that contains `offset`. A line start more than [`LINE_SCAN`] back is
+    /// found with the complete line index; before that, `offset - LINE_SCAN` stands in for it, so
+    /// the scan never reads more than [`LINE_SCAN`] bytes.
     fn line_start(&self, offset: u64) -> u64 {
         let near = offset.saturating_sub(LINE_SCAN);
         if let Some(p) = self.rfind_newline(near..offset) {
@@ -596,13 +631,13 @@ impl Buffer {
         if near == 0 {
             return 0;
         }
-        if let Some(s) = self.offset_of_line(self.line_of(offset).line) {
-            return s;
-        }
-        self.rfind_newline(0..near).map_or(0, |p| p + 1)
+        self.offset_of_line(self.line_of(offset).line)
+            .unwrap_or(near)
     }
 
-    /// Offset of the `\n` that ends the line starting at `start`, if any.
+    /// Offset of the `\n` that ends the line starting at `start`, if any. A line end more than
+    /// [`LINE_SCAN`] away is found with the complete line index; before that it is unknown and
+    /// the line runs to the end of the text, so the scan never reads more than [`LINE_SCAN`] bytes.
     fn line_end(&self, start: u64) -> Option<u64> {
         let near = (start + LINE_SCAN).min(self.len);
         if let Some(p) = self.find_newline(start..near) {
@@ -611,12 +646,8 @@ impl Buffer {
         if near == self.len {
             return None;
         }
-        if self.index.is_complete() {
-            return self
-                .offset_of_line(self.line_of(start).line + 1)
-                .map(|s| s - 1);
-        }
-        self.find_newline(near..self.len)
+        self.offset_of_line(self.line_of(start).line + 1)
+            .map(|s| s - 1)
     }
 
     fn find_newline(&self, range: Range<u64>) -> Option<u64> {
@@ -647,7 +678,23 @@ impl Buffer {
     /// True when the file on disk is no longer the one mapped at open (or last save):
     /// its length, mtime, device or inode changed, or it is gone. The UI must then lock the buffer.
     pub fn changed_on_disk(&self) -> bool {
-        fs::metadata(&self.path).map_or(true, |m| FileId::of(&m) != self.id)
+        self.disk_change().is_some()
+    }
+
+    /// How the file on disk differs from the one mapped at open (or last save); `None` when it
+    /// is the same. Only [`DiskChange::InPlace`] makes the mapping unsafe to read.
+    pub fn disk_change(&self) -> Option<DiskChange> {
+        let Ok(meta) = fs::metadata(&self.path) else {
+            return Some(DiskChange::Gone);
+        };
+        let now = FileId::of(&meta);
+        if (now.dev, now.ino) != (self.id.dev, self.id.ino) {
+            Some(DiskChange::Replaced)
+        } else if now != self.id {
+            Some(DiskChange::InPlace)
+        } else {
+            None
+        }
     }
 
     /// Writes the edited text to the file. Without edits, it does nothing.
@@ -657,6 +704,7 @@ impl Buffer {
     /// On error or cancel (`ErrorKind::Interrupted`) the original file is untouched and the temp file
     /// is removed. After success the history and the add buffer are cleared.
     /// `progress` gets the bytes written so far. Owner, extended attributes and hard links are not kept.
+    /// A symbolic link stays a link: the file it points to is replaced.
     pub fn save(&mut self, cancel: &AtomicBool, progress: impl FnMut(u64)) -> io::Result<()> {
         if !self.edited() {
             return Ok(());
@@ -667,8 +715,39 @@ impl Buffer {
 
     /// The first half of [`Buffer::save`]: writes the file and leaves the buffer as it is, so
     /// other readers can use it meanwhile. Call [`Buffer::reload`] after it succeeds.
-    pub fn write_back(&self, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> io::Result<()> {
-        let dir = match self.path.parent() {
+    pub fn write_back(&self, cancel: &AtomicBool, progress: impl FnMut(u64)) -> io::Result<()> {
+        self.write_file(&self.path, cancel, progress)
+    }
+
+    /// Writes the edited text to another file `path` (Save As) the way [`Buffer::write_back`]
+    /// does: temp file and rename, so a file that exists is never truncated. The buffer is not
+    /// changed. Refuses (`ErrorKind::InvalidInput`) a `path` that is the mapped file itself
+    /// (same device and inode): use [`Buffer::save`] for it.
+    pub fn write_to(
+        &self,
+        path: impl AsRef<Path>,
+        cancel: &AtomicBool,
+        progress: impl FnMut(u64),
+    ) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Ok(meta) = fs::metadata(path)
+            && (meta.dev(), meta.ino()) == (self.id.dev, self.id.ino)
+        {
+            let msg = "the target is the open file itself; save it instead";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+        self.write_file(path, cancel, progress)
+    }
+
+    /// Writes the text to a temp file next to `target` (after symbolic links) and renames it over.
+    fn write_file(
+        &self,
+        target: &Path,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(u64),
+    ) -> io::Result<()> {
+        let target = resolve(target)?;
+        let dir = match target.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
         };
@@ -677,6 +756,10 @@ impl Buffer {
             let msg = format!("{} bytes needed, {free} free", self.len);
             return Err(io::Error::new(io::ErrorKind::StorageFull, msg));
         }
+        // An existing target keeps its permissions; a new one takes those of the open file.
+        let permissions = fs::metadata(&target)
+            .or_else(|_| fs::metadata(&self.path))
+            .map(|m| m.permissions());
         let mut tmp = tempfile::Builder::new()
             .prefix(".tasnote-save-")
             .tempfile_in(&dir)?;
@@ -694,10 +777,11 @@ impl Buffer {
         }
         out.flush()?;
         drop(out);
-        tmp.as_file()
-            .set_permissions(fs::metadata(&self.path)?.permissions())?;
+        if let Ok(permissions) = permissions {
+            tmp.as_file().set_permissions(permissions)?;
+        }
         tmp.as_file().sync_all()?;
-        tmp.persist(&self.path).map_err(|e| e.error)?;
+        tmp.persist(&target).map_err(|e| e.error)?;
         File::open(&dir)?.sync_all()
     }
 

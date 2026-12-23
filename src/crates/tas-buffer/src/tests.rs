@@ -413,6 +413,28 @@ fn lines_at_uses_the_index_for_lines_longer_than_the_scan_window() {
 }
 
 #[test]
+fn lines_before_the_index_scan_at_most_the_window() {
+    // One line of 3 scan windows, then a short one; the index has not started.
+    let long = "y".repeat(3 * LINE_SCAN as usize);
+    let data = format!("{long}\nb");
+    let (_dir, b) = open(data.as_bytes(), CHECKPOINT_FOR_TESTS, false);
+    assert!(!b.lines_complete());
+    // The end is past the window: unknown, so the line runs to the end of the text.
+    let lines = b.lines_at(0, 5, 4);
+    assert_eq!(lines.len(), 1);
+    assert_eq!((lines[0].start, lines[0].len), (0, b.len()));
+    // The start is past the window: the window edge stands in for it.
+    let at = 2 * LINE_SCAN + 7;
+    assert_eq!(b.lines_at(at, 1, 4)[0].start, at - LINE_SCAN);
+    // Once the index is complete, both are exact.
+    finish(&b);
+    let lines = b.lines_at(at, 5, 4);
+    assert_eq!(lines.len(), 2);
+    assert_eq!((lines[0].start, lines[0].len), (0, 3 * LINE_SCAN));
+    assert_eq!(&lines[1].text[..], b"b");
+}
+
+#[test]
 fn empty_file_has_one_empty_line_and_accepts_edits() {
     let (_dir, mut b) = open(b"", CHECKPOINT_FOR_TESTS, true);
     finish(&b);
@@ -626,7 +648,10 @@ fn replace_all_is_one_undo_step() {
     finish(&b);
     let q = query("cat", false, true);
     assert_eq!(b.count_matches(&q, &no_cancel(), |_| {}), Some(3));
-    assert_eq!(b.replace_all(&q, "lion\n", &no_cancel(), |_| {}), Some(3));
+    assert_eq!(
+        b.replace_all(&q, "lion\n", &no_cancel(), |_| {}),
+        Replaced::Done(3)
+    );
     assert_eq!(all(&b), b"lion\n dog lion\n\nlion\n");
     assert_eq!(b.line_count().line, 5);
     assert_eq!(b.offset_of_line(2), Some(15));
@@ -634,12 +659,55 @@ fn replace_all_is_one_undo_step() {
     assert!(b.undo());
     assert_eq!(all(&b), b"cat dog cat\ncat");
     assert!(!b.undo());
-    assert_eq!(b.replace_all(&q, "", &AtomicBool::new(true), |_| {}), None);
+    assert_eq!(
+        b.replace_all(&q, "", &AtomicBool::new(true), |_| {}),
+        Replaced::Canceled
+    );
     assert_eq!(
         b.replace_all(&query("zebra", false, true), "x", &no_cancel(), |_| {}),
-        Some(0)
+        Replaced::Done(0)
     );
     assert!(!b.edited());
+}
+
+#[test]
+fn replace_all_refuses_more_matches_than_the_cap() {
+    let (_dir, mut b) = open(b"a a a a a", CHECKPOINT_FOR_TESTS, true);
+    let q = query("a", false, true);
+    let mut seen = 0;
+    let result = b.replace_all_capped(&q, "b", 3, &no_cancel(), |_| seen += 1);
+    assert_eq!(result, Replaced::TooMany);
+    assert_eq!(all(&b), b"a a a a a", "unchanged");
+    assert!(!b.edited() && !b.undo());
+    // Exactly at the cap is fine.
+    let (_dir, mut b) = open(b"a a a", CHECKPOINT_FOR_TESTS, true);
+    assert_eq!(
+        b.replace_all_capped(&q, "b", 3, &no_cancel(), |_| {}),
+        Replaced::Done(3)
+    );
+    assert_eq!(all(&b), b"b b b");
+}
+
+#[test]
+fn find_stops_inside_a_chunk_once_canceled() {
+    // All 100 matches are in one chunk: a cancel from the first match stops the rest.
+    let data = b"x".repeat(100);
+    let (_dir, b) = open(&data, CHECKPOINT_FOR_TESTS, true);
+    let cancel = AtomicBool::new(false);
+    let mut seen = 0;
+    let done = b.find(
+        &query("x", false, true),
+        0,
+        &cancel,
+        |_| {},
+        |_| {
+            seen += 1;
+            cancel.store(true, Relaxed);
+            true
+        },
+    );
+    assert!(!done);
+    assert_eq!(seen, 1);
 }
 
 // ---- Save and disk changes ----
@@ -723,10 +791,12 @@ fn changed_on_disk_detects_length_mtime_replace_and_delete() {
     let (_dir, path) = write(b"abc");
     let b = Buffer::open(&path).unwrap();
     assert!(!b.changed_on_disk());
+    assert_eq!(b.disk_change(), None);
     let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_modified(SystemTime::now() + Duration::from_secs(60))
         .unwrap();
     assert!(b.changed_on_disk(), "mtime");
+    assert_eq!(b.disk_change(), Some(DiskChange::InPlace), "mtime");
 
     let b = Buffer::open(&path).unwrap();
     fs::OpenOptions::new()
@@ -736,6 +806,7 @@ fn changed_on_disk_detects_length_mtime_replace_and_delete() {
         .write_all(b"d")
         .unwrap();
     assert!(b.changed_on_disk(), "length");
+    assert_eq!(b.disk_change(), Some(DiskChange::InPlace), "length");
 
     let b = Buffer::open(&path).unwrap();
     let other = path.with_extension("new");
@@ -749,6 +820,7 @@ fn changed_on_disk_detects_length_mtime_replace_and_delete() {
         .unwrap();
     fs::rename(&other, &path).unwrap();
     assert!(b.changed_on_disk(), "inode");
+    assert_eq!(b.disk_change(), Some(DiskChange::Replaced), "inode");
     assert_eq!(
         all(&b),
         b"abcd",
@@ -757,6 +829,67 @@ fn changed_on_disk_detects_length_mtime_replace_and_delete() {
 
     fs::remove_file(&path).unwrap();
     assert!(b.changed_on_disk(), "deleted");
+    assert_eq!(b.disk_change(), Some(DiskChange::Gone), "deleted");
+}
+
+#[test]
+fn write_to_never_touches_the_mapped_file() {
+    let (dir, path) = write(b"original text");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let mut b = Buffer::open(&path).unwrap();
+    b.replace(0..8, "edited");
+    let err = b.write_to(&path, &no_cancel(), |_| {}).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    // A hard link is the same file too.
+    let link = dir.path().join("link.txt");
+    fs::hard_link(&path, &link).unwrap();
+    let err = b.write_to(&link, &no_cancel(), |_| {}).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    fs::remove_file(&link).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"original text");
+    assert_eq!(all(&b), b"edited text", "the mapping is intact");
+
+    // A new file gets the text and the permissions of the open file.
+    let copy = dir.path().join("copy.txt");
+    let mut reported = 0;
+    b.write_to(&copy, &no_cancel(), |n| reported = n).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), b"edited text");
+    assert_eq!(reported, 11);
+    assert_eq!(
+        fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    // An existing other file is replaced whole, with no temp file left; the buffer is unchanged.
+    fs::write(&copy, b"a much longer old content than the text").unwrap();
+    b.write_to(&copy, &no_cancel(), |_| {}).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), b"edited text");
+    assert_eq!(dir_entries(dir.path()), ["copy.txt", "file.txt"]);
+    assert!(b.edited() && !b.changed_on_disk());
+    // A file that replaced the open one (new inode) can be written over.
+    fs::rename(&copy, &path).unwrap();
+    assert_eq!(b.disk_change(), Some(DiskChange::Replaced));
+    b.write_to(&path, &no_cancel(), |_| {}).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"edited text");
+}
+
+#[test]
+fn save_through_a_symlink_keeps_the_link() {
+    let (dir, path) = write(b"target text");
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let mut b = Buffer::open(&link).unwrap();
+    b.insert(0, "new ");
+    b.save(&no_cancel(), |_| {}).unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"new target text");
+    assert_eq!(dir_entries(dir.path()), ["file.txt", "link.txt"]);
+    assert_eq!(all(&b), b"new target text");
+    assert!(!b.changed_on_disk());
 }
 
 // ---- Benchmark ----

@@ -24,14 +24,14 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex};
 use std::cell::{Cell, RefCell};
-use std::io::{self, Write as _};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
-use tas_buffer::{Buffer, Kind, LONG_LINE, LineSlice, Query};
+use tas_buffer::{Buffer, DiskChange, Kind, LONG_LINE, LineSlice, MAX_REPLACE, Query, Replaced};
 
 /// A file over this size opens in the big-file Page.
 pub const BIG_FILE: u64 = 8 << 20;
@@ -281,6 +281,7 @@ fn utf8_len(lead: u8) -> usize {
 
 /// The caret stop before `at`: one character back, `\r\n` as one.
 fn prev_boundary(b: &Buffer, at: u64) -> u64 {
+    let at = at.min(b.len());
     if at == 0 {
         return 0;
     }
@@ -314,13 +315,31 @@ fn next_boundary(b: &Buffer, at: u64) -> u64 {
     at + if whole { n as u64 } else { 1 }
 }
 
-/// The line that holds `offset`, with at most `cap` bytes of text.
+/// Drops a character that the cap of a long line cut in two, so the text ends on a character
+/// boundary: End, clicks and the caret never land inside a character.
+fn cut_to_char(line: &mut LineSlice) {
+    if line.len == line.text.len() as u64 {
+        return;
+    }
+    let text = &line.text;
+    let tail = text.len().saturating_sub(3);
+    if let Some(i) = (tail..text.len()).rev().find(|&i| text[i] & 0xC0 != 0x80)
+        && text[i] >= 0xC0
+        && utf8_len(text[i]) > text.len() - i
+    {
+        line.text.truncate(i);
+    }
+}
+
+/// The line that holds `offset`, with at most `cap` bytes of text (cut on a character boundary).
 fn line_at(b: &Buffer, offset: u64, cap: u64) -> LineSlice {
-    b.lines_at(offset, 1, cap).pop().unwrap_or(LineSlice {
+    let mut line = b.lines_at(offset, 1, cap).pop().unwrap_or(LineSlice {
         start: 0,
         len: 0,
         text: Vec::new(),
-    })
+    });
+    cut_to_char(&mut line);
+    line
 }
 
 /// The start of the line `n` lines after (or before, when negative) the line that starts at
@@ -401,6 +420,27 @@ fn scan_line_start(b: &Buffer, line: u64, cancel: &AtomicBool, done: &AtomicU64)
     Some(b.len())
 }
 
+/// Stores a hit streamed by a Find job; false (stop) once the job is canceled.
+fn collect_hit(
+    hits: &Mutex<Vec<Range<u64>>>,
+    count: &AtomicU64,
+    cancel: &AtomicBool,
+    hit: Range<u64>,
+) -> bool {
+    if cancel.load(Relaxed) {
+        return false;
+    }
+    if count.fetch_add(1, Relaxed) < MAX_HITS as u64 {
+        lock(hits).push(hit);
+    }
+    true
+}
+
+/// The Notice for more matches than Replace all takes.
+fn too_many(n: u64) -> String {
+    format!("Too many matches ({}); narrow the search", group_digits(n))
+}
+
 /// The hits that touch `range`, from a list sorted by start.
 fn visible_hits(hits: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
     let first = hits.partition_point(|h| h.end <= range.start);
@@ -411,13 +451,31 @@ fn visible_hits(hits: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
         .collect()
 }
 
+/// UTF-16 text shows as bytes read two at a time would corrupt it when typed into: read-only.
+fn opens_read_only(kind: Kind) -> bool {
+    use tas_buffer::Encoding::{Utf16Be, Utf16Le};
+    matches!(
+        kind,
+        Kind::Text {
+            encoding: Utf16Le | Utf16Be,
+            ..
+        }
+    )
+}
+
 fn encoding_chip(kind: Kind) -> EncodingChip {
+    use tas_buffer::Encoding;
     match kind {
         Kind::Text {
             encoding,
             line_ending,
         } => EncodingChip {
-            bom: encoding == tas_buffer::Encoding::Utf8Bom,
+            charset: match encoding {
+                Encoding::Utf16Le => "UTF-16 LE",
+                Encoding::Utf16Be => "UTF-16 BE",
+                _ => "UTF-8",
+            },
+            bom: encoding == Encoding::Utf8Bom,
             ending: match line_ending {
                 tas_buffer::LineEnding::Crlf => LineEnding::CrLf,
                 tas_buffer::LineEnding::Mixed => LineEnding::Mixed,
@@ -425,6 +483,7 @@ fn encoding_chip(kind: Kind) -> EncodingChip {
             },
         },
         Kind::Binary => EncodingChip {
+            charset: "UTF-8",
             bom: false,
             ending: LineEnding::Lf,
         },
@@ -451,8 +510,11 @@ pub enum BigPageEvent {
     /// The text or its saved state changed: the unsaved dot follows `edited`.
     Edited,
     Notice(Level, String),
-    /// The file changed on disk; typing waits for Reload or Save As.
-    ChangedOnDisk,
+    /// The file changed on disk; typing waits for Reload, or Save As when `save_as` (the mapping
+    /// still shows the old file; after a change in place it does not).
+    ChangedOnDisk {
+        save_as: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,6 +602,10 @@ pub struct BigPage {
     job: Option<Job>,
     /// Changed on disk: no reads of the mapping, no typing.
     locked: bool,
+    /// How it changed; Save As needs a mapping that still shows the old file.
+    change: Option<DiskChange>,
+    /// UTF-16 text: no typing.
+    read_only: bool,
     area: Rc<Cell<Bounds<Pixels>>>,
     track: Rc<Cell<Bounds<Pixels>>>,
     /// Where the caret was drawn, in the window.
@@ -614,6 +680,8 @@ impl BigPage {
             hit_rows: RefCell::default(),
             job: None,
             locked: false,
+            change: None,
+            read_only: opens_read_only(kind),
             area: Rc::default(),
             track: Rc::default(),
             caret_box: None,
@@ -638,6 +706,11 @@ impl BigPage {
         self.encoding
     }
 
+    /// UTF-16 text opens read-only.
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Unsaved edits; `None` while a writer holds the buffer.
     pub fn edited(&self) -> Option<bool> {
         Some(self.buf.try_read().ok()?.edited())
@@ -649,6 +722,9 @@ impl BigPage {
 
     /// The first MB of the text, for callers that want "the text" (outline, preview).
     pub fn head_text(&self) -> String {
+        if self.locked {
+            return String::new();
+        }
         self.buf.try_read().map_or_else(
             |_| String::new(),
             |b| String::from_utf8_lossy(&b.read(0..1 << 20)).into_owned(),
@@ -670,6 +746,9 @@ impl BigPage {
     }
 
     pub fn word_at_caret(&self) -> Option<String> {
+        if self.locked {
+            return None;
+        }
         let b = self.buf.try_read().ok()?;
         let line = line_at(&b, self.caret, LONG_LINE);
         let text = String::from_utf8_lossy(&line.text);
@@ -736,8 +815,13 @@ impl BigPage {
         cx.emit(BigPageEvent::Notice(level, text.into()));
     }
 
-    /// Typing waits while the file is locked, saved or replaced, and in show-all.
+    /// Typing waits while the file is locked, saved or replaced, and in show-all; never in UTF-16.
     fn can_type(&self, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            let text = "UTF-16 text opens read-only here; ⇧⌘B shows its bytes";
+            self.notice(Level::Info, text, cx);
+            return false;
+        }
         if self.locked {
             let text = "The file changed on disk: Reload or Save As first";
             self.notice(Level::Info, text, cx);
@@ -773,12 +857,18 @@ impl BigPage {
         if self.locked || self.busy_writing() {
             return;
         }
-        if self.buf.try_read().is_ok_and(|b| b.changed_on_disk()) {
+        if let Some(change) = self.buf.try_read().ok().and_then(|b| b.disk_change()) {
             self.locked = true;
+            self.change = Some(change);
             self.stop_job(cx);
-            cx.emit(BigPageEvent::ChangedOnDisk);
+            self.ask_changed(cx);
             cx.notify();
         }
+    }
+
+    fn ask_changed(&self, cx: &mut Context<Self>) {
+        let save_as = self.change != Some(DiskChange::InPlace);
+        cx.emit(BigPageEvent::ChangedOnDisk { save_as });
     }
 
     /// Runs `work` on the background executor as the one Job; `then` gets its result.
@@ -789,6 +879,11 @@ impl BigPage {
         work: impl FnOnce(&Shared, &AtomicBool, &AtomicU64) -> T + Send + 'static,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
+        // A save or Replace all is never stopped by another task.
+        if self.busy_writing() {
+            let text = "Wait for the task in the Status bar, or stop it with Esc";
+            return self.notice(Level::Info, text, cx);
+        }
         self.stop_job(cx);
         let total = self.len();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -893,7 +988,7 @@ impl BigPage {
     pub fn answer_changed(&mut self, answer: Option<usize>, cx: &mut Context<Self>) {
         match answer {
             Some(0) => self.reload_from_disk(cx),
-            Some(1) => self.save_as(cx),
+            Some(1) if self.change != Some(DiskChange::InPlace) => self.save_as(cx),
             // Another Prompt strip took its place: ask again at the next check.
             _ => self.locked = false,
         }
@@ -905,6 +1000,7 @@ impl BigPage {
             Ok(buf) => {
                 *write(&self.buf) = buf;
                 self.locked = false;
+                self.change = None;
                 self.after_reload(cx);
             }
             Err(err) => {
@@ -929,7 +1025,7 @@ impl BigPage {
             };
             this.update(cx, |this, cx| match path {
                 Some(path) => this.write_copy(path, cx),
-                None => cx.emit(BigPageEvent::ChangedOnDisk),
+                None => this.ask_changed(cx),
             })
             .ok();
         })
@@ -941,22 +1037,8 @@ impl BigPage {
         self.run(
             JobKind::SaveAs,
             cx,
-            move |buf, cancel, done| -> io::Result<()> {
-                let b = read(buf);
-                let mut out = io::BufWriter::new(std::fs::File::create(&target)?);
-                let mut n = 0;
-                for chunk in b.chunks(0..b.len()) {
-                    for part in chunk.chunks(STEP) {
-                        if cancel.load(Relaxed) {
-                            return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled"));
-                        }
-                        out.write_all(part)?;
-                        n += part.len() as u64;
-                        done.store(n, Relaxed);
-                    }
-                }
-                out.flush()?;
-                out.get_ref().sync_all()
+            move |buf, cancel, done| {
+                read(buf).write_to(&target, cancel, |n| done.store(n, Relaxed))
             },
             move |this, written, cx| match written {
                 Ok(()) => {
@@ -966,7 +1048,7 @@ impl BigPage {
                 Err(err) => {
                     let text = format!("Cannot write {}: {err}", to.display());
                     this.notice(Level::Error, text, cx);
-                    cx.emit(BigPageEvent::ChangedOnDisk);
+                    this.ask_changed(cx);
                 }
             },
         );
@@ -1351,8 +1433,10 @@ impl BigPage {
     /// Searches from the start again, streaming hits.
     fn restart_find(&mut self, cx: &mut Context<Self>) {
         self.stop_reader(cx);
-        lock(&self.hits).clear();
-        self.hit_count.store(0, Relaxed);
+        // New lists: a stopped search that is still in its step pushes into its own.
+        self.hits = Arc::default();
+        self.hit_count = Arc::default();
+        *self.hit_rows.borrow_mut() = Default::default();
         if let Some(find) = &mut self.find {
             find.finished = false;
             find.confirm = None;
@@ -1373,12 +1457,7 @@ impl BigPage {
                     0,
                     cancel,
                     |p| done.store(p, Relaxed),
-                    |r| {
-                        if count.fetch_add(1, Relaxed) < MAX_HITS as u64 {
-                            lock(&hits).push(r);
-                        }
-                        true
-                    },
+                    |r| collect_hit(&hits, &count, cancel, r),
                 )
             },
             |this, finished, _| {
@@ -1417,10 +1496,14 @@ impl BigPage {
             move |buf, cancel, done| {
                 read(buf).count_matches(&query, cancel, |p| done.store(p, Relaxed))
             },
-            |this, counted, _| {
-                if let (Some(n), Some(find)) = (counted, &mut this.find) {
-                    find.confirm = Some(n);
+            |this, counted, cx| match counted {
+                Some(n) if n > MAX_REPLACE => this.notice(Level::Info, too_many(n), cx),
+                Some(n) => {
+                    if let Some(find) = &mut this.find {
+                        find.confirm = Some(n);
+                    }
                 }
+                None => {}
             },
         );
     }
@@ -1444,8 +1527,8 @@ impl BigPage {
             move |buf, cancel, done| {
                 write(buf).replace_all(&query, &replacement, cancel, |p| done.store(p, Relaxed))
             },
-            move |this, replaced, cx| {
-                if let Some(n) = replaced {
+            move |this, replaced, cx| match replaced {
+                Replaced::Done(n) => {
                     if n > 0 {
                         this.undo_carets.push(caret);
                         this.redo_carets.clear();
@@ -1455,6 +1538,14 @@ impl BigPage {
                     let text = format!("Replaced {} hits (one ⌘Z step)", group_digits(n));
                     this.notice(Level::Info, text, cx);
                 }
+                Replaced::TooMany => {
+                    let text = format!(
+                        "Too many matches (over {}); narrow the search",
+                        group_digits(MAX_REPLACE)
+                    );
+                    this.notice(Level::Info, text, cx);
+                }
+                Replaced::Canceled => {}
             },
         );
     }
@@ -1504,6 +1595,10 @@ impl BigPage {
             rows: lines
                 .into_iter()
                 .zip(first.line..)
+                .map(|(mut l, n)| {
+                    cut_to_char(&mut l);
+                    (l, n)
+                })
                 .map(|(l, n)| Row {
                     label: gutter_label(n, first.exact),
                     marked: marks
@@ -2216,8 +2311,10 @@ impl TasApp {
         let subscription = cx.subscribe_in(&view, window, move |this, view, event, window, cx| {
             this.on_big_event(&watched, view, event, window, cx)
         });
-        let encoding = view.read(cx).encoding();
-        StackEntry::big(path, view, encoding, subscription)
+        let (encoding, read_only) = (view.read(cx).encoding(), view.read(cx).read_only());
+        let mut entry = StackEntry::big(path, view, encoding, subscription);
+        entry.read_only = read_only;
+        entry
     }
 
     fn big_view(&self, entry: &StackEntry) -> Option<Entity<BigPage>> {
@@ -2245,11 +2342,19 @@ impl TasApp {
                 cx.notify();
             }
             BigPageEvent::Notice(level, text) => self.notify(*level, text.clone(), cx),
-            BigPageEvent::ChangedOnDisk => {
+            BigPageEvent::ChangedOnDisk { save_as } => {
+                let (detail, buttons): (&str, &'static [&'static str]) = if *save_as {
+                    let detail = "Reload it, or first save your version to another file.";
+                    (detail, &["Reload", "Save As…"])
+                } else {
+                    let detail = "Another program wrote into it, so your version cannot be \
+                                  saved: reload it.";
+                    (detail, &["Reload"])
+                };
                 let answer = self.ask(
                     format!("{path} changed on disk"),
-                    "Reload it, or first save your version to another file.".into(),
-                    &["Reload", "Save As…"],
+                    detail.into(),
+                    buttons,
                     Some(path.to_owned()),
                     true,
                     cx,
@@ -2449,6 +2554,72 @@ mod tests {
         assert_eq!(start_of(5000), Some(b.len()));
         cancel.store(true, Relaxed);
         assert_eq!(start_of(10), None);
+    }
+
+    #[test]
+    fn caret_past_the_end_steps_back_without_a_panic() {
+        let (_dir, b) = buffer("abé");
+        assert_eq!(
+            prev_boundary(&b, b.len() + 10),
+            2,
+            "clamped to the end, then before é"
+        );
+        assert_eq!(prev_boundary(&b, b.len() + 1), 2);
+    }
+
+    #[test]
+    fn long_lines_are_cut_on_a_character_boundary() {
+        // é (2 bytes) straddles the cap: the text stops before it.
+        let mut text = "a".repeat(LONG_LINE as usize - 1);
+        text.push('é');
+        text.push_str(&"b".repeat(50));
+        let (_dir, b) = buffer(&text);
+        let line = line_at(&b, 0, LONG_LINE);
+        assert_eq!(line.text.len() as u64, LONG_LINE - 1);
+        assert_eq!(line.len, text.len() as u64);
+        // A whole character at the cap stays, and a short line is never cut.
+        let (_dir, b) = buffer(&"a".repeat(LONG_LINE as usize + 5));
+        assert_eq!(line_at(&b, 0, LONG_LINE).text.len() as u64, LONG_LINE);
+        let (_dir, b) = buffer("aé");
+        assert_eq!(line_at(&b, 0, LONG_LINE).text, "aé".as_bytes());
+        // A 4-byte character cut after 1, 2 or 3 bytes.
+        for keep in 1..4 {
+            let mut text = "a".repeat(LONG_LINE as usize - keep);
+            text.push('😀');
+            text.push('z');
+            let (_dir, b) = buffer(&text);
+            let line = line_at(&b, 0, LONG_LINE);
+            assert_eq!(line.text.len(), LONG_LINE as usize - keep, "keep {keep}");
+        }
+    }
+
+    #[test]
+    fn utf16_opens_read_only_with_its_name_on_the_chip() {
+        let le = tas_buffer::sniff(b"\xFF\xFEa\0\n\0");
+        assert!(opens_read_only(le));
+        assert_eq!(encoding_chip(le).label(), "UTF-16 LE · LF");
+        let be = tas_buffer::sniff(b"\xFE\xFF\0a");
+        assert!(opens_read_only(be));
+        assert!(encoding_chip(be).label().starts_with("UTF-16 BE"));
+        let utf8 = tas_buffer::sniff(b"plain\r\n");
+        assert!(!opens_read_only(utf8));
+        assert_eq!(encoding_chip(utf8).label(), "UTF-8 · CRLF");
+        assert!(!opens_read_only(Kind::Binary));
+    }
+
+    #[test]
+    fn a_canceled_find_stores_no_more_hits() {
+        let (hits, count, cancel) = (Mutex::default(), AtomicU64::new(0), AtomicBool::new(false));
+        assert!(collect_hit(&hits, &count, &cancel, 0..1));
+        cancel.store(true, Relaxed);
+        assert!(!collect_hit(&hits, &count, &cancel, 2..3));
+        assert_eq!(lock(&hits).len(), 1, "only the hit before the cancel");
+        assert_eq!(lock(&hits)[0], 0..1);
+        assert_eq!(count.load(Relaxed), 1);
+        assert_eq!(
+            too_many(12_000_000),
+            "Too many matches (12,000,000); narrow the search"
+        );
     }
 
     #[test]

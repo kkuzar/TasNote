@@ -112,6 +112,9 @@ pub fn render(app: &TasApp, cx: &mut Context<TasApp>) -> AnyElement {
     let Some(PageContent::Bytes(view)) = app.active_entry().map(|e| &e.page) else {
         return hint("The Inspector is for the Byte view (⇧⌘B)", cx);
     };
+    if view.read(cx).stale {
+        return hint("The file changed on disk: reload it first", cx);
+    }
     let (rows, title, big_endian) = {
         let view = view.read(cx);
         let buf = view.buffer();

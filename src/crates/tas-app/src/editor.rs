@@ -164,9 +164,12 @@ pub enum LineEnding {
     Mixed,
 }
 
-/// "UTF-8 · LF". Only UTF-8 files open, so the chip tells the BOM and the line ending.
+/// "UTF-8 · LF": the character set, the BOM and the line ending. Only UTF-8 files are
+/// editable; the big-file Page shows UTF-16 read-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncodingChip {
+    /// "UTF-8", or "UTF-16 LE" / "UTF-16 BE".
+    pub charset: &'static str,
     pub bom: bool,
     pub ending: LineEnding,
 }
@@ -195,6 +198,7 @@ impl EncodingChip {
             _ => LineEnding::Lf,
         };
         Self {
+            charset: "UTF-8",
             bom: text.starts_with('\u{feff}'),
             ending,
         }
@@ -207,7 +211,7 @@ impl EncodingChip {
             LineEnding::CrLf => "CRLF",
             LineEnding::Mixed => "Mixed",
         };
-        format!("UTF-8{bom} · {ending}")
+        format!("{}{bom} · {ending}", self.charset)
     }
 }
 
@@ -275,6 +279,7 @@ impl StackEntry {
             page: PageContent::Bytes(view),
             mode: ModeChip::Bytes,
             encoding: EncodingChip {
+                charset: "UTF-8",
                 bom: false,
                 ending: LineEnding::Lf,
             },

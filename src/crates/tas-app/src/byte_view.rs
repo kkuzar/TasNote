@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
-use tas_buffer::Buffer;
+use tas_buffer::{Buffer, DiskChange};
 
 /// Bytes in one row.
 const ROW: u64 = 16;
@@ -192,6 +192,9 @@ pub struct ByteView {
     pub hint: Option<&'static str>,
     /// A save runs or asks a question: no typing.
     pub saving: bool,
+    /// The file changed in place on disk ([`DiskChange::InPlace`]): the mapping is stale, so
+    /// nothing reads it and nothing is typed until a reload.
+    pub stale: bool,
     /// First row on screen.
     top: u64,
     /// Scroll distance that is not yet a whole row.
@@ -211,6 +214,7 @@ impl ByteView {
             big_endian: false,
             hint,
             saving: false,
+            stale: false,
             top: 0,
             scroll: 0.,
             area: Rc::default(),
@@ -239,6 +243,7 @@ impl ByteView {
     /// Maps the file again, after it changed on disk and there is nothing to keep.
     pub fn reload(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
         self.buffer_mut().reload()?;
+        self.stale = false;
         let len = self.len();
         self.caret.go(self.caret.pos, false, len);
         let hint = file_kind_hint(&self.buffer().read(0..16));
@@ -351,7 +356,7 @@ impl ByteView {
                 low: false,
             };
             cx.notify();
-        } else if mods.platform && key == "z" && !self.saving {
+        } else if mods.platform && key == "z" && self.can_edit() {
             let done = if mods.shift {
                 self.buffer_mut().redo()
             } else {
@@ -364,7 +369,7 @@ impl ByteView {
         } else if !mods.platform
             && !mods.control
             && !mods.alt
-            && !self.saving
+            && self.can_edit()
             && let [c] = key.as_bytes()
             && let Some(digit) = char::from(*c).to_digit(16)
         {
@@ -377,6 +382,10 @@ impl ByteView {
             return;
         }
         cx.stop_propagation();
+    }
+
+    fn can_edit(&self) -> bool {
+        !self.saving && !self.stale
     }
 
     fn row(&self, row: u64, bytes: &[u8], digits: usize, cx: &App) -> AnyElement {
@@ -455,7 +464,9 @@ impl Render for ByteView {
         // One more row than fits, for the cut one at the bottom.
         let first = self.top * ROW;
         let shown = (self.visible_rows() + 1) * ROW;
-        let rows: Vec<_> = {
+        let rows: Vec<_> = if self.stale {
+            Vec::new()
+        } else {
             let buf = self.buffer();
             let bytes = buf.read(first..first.saturating_add(shown));
             bytes
@@ -531,7 +542,13 @@ impl Render for ByteView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .child(measure)
-                    .child(div().px(px(PADDING)).children(rows)),
+                    .child(div().px(px(PADDING)).children(rows))
+                    .children(self.stale.then(|| {
+                        div()
+                            .px(px(PADDING))
+                            .text_color(theme::faint(cx))
+                            .child("The file changed on disk. Reload it to see its bytes.")
+                    })),
             )
     }
 }
@@ -553,8 +570,13 @@ impl TasApp {
             self.notify(Level::Info, "A save is already running", cx);
             return Task::ready(false);
         }
-        let changed = view.read(cx).buffer().changed_on_disk();
-        let answer = changed.then(|| {
+        let change = view.read(cx).buffer().disk_change();
+        if change == Some(DiskChange::InPlace) {
+            // The mapping is stale: writing it would mix old and new bytes.
+            self.ask_reload_bytes(path, view, cx);
+            return Task::ready(false);
+        }
+        let answer = change.is_some().then(|| {
             self.ask(
                 format!("{path} changed on disk"),
                 "Another program or a sync changed or removed this file.".into(),
@@ -865,10 +887,14 @@ impl TasApp {
         let Some(view) = self.byte_view(path) else {
             return false;
         };
-        if view.read(cx).saving || !view.read(cx).buffer().changed_on_disk() {
+        let change = view.read(cx).buffer().disk_change();
+        // A stale view already waits for its Reload answer.
+        if view.read(cx).saving || view.read(cx).stale || change.is_none() {
             return true;
         }
-        if view.read(cx).edited() {
+        if change == Some(DiskChange::InPlace) && view.read(cx).edited() {
+            self.ask_reload_bytes(path.to_owned(), view, cx);
+        } else if view.read(cx).edited() {
             self.notify(
                 Level::Warning,
                 format!("{path} changed on disk; ⌘S asks before it overwrites"),
@@ -880,6 +906,37 @@ impl TasApp {
             self.bytes_saved(path, cx);
         }
         true
+    }
+
+    /// The file of a Bytes document with edits changed in place: the view stops reading the stale
+    /// mapping and the only way on is Reload, which drops the edits.
+    fn ask_reload_bytes(&mut self, path: String, view: Entity<ByteView>, cx: &mut Context<Self>) {
+        view.update(cx, |view, cx| {
+            view.stale = true;
+            cx.notify();
+        });
+        let answer = self.ask(
+            format!("{path} changed on disk"),
+            "Another program wrote into this file, so your byte changes cannot be saved over it. \
+             Reload shows the file as it is now; your changes are lost."
+                .into(),
+            &["Reload"],
+            Some(path.clone()),
+            true,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let reloaded = view.update(cx, |view, cx| view.reload(cx));
+            this.update(cx, |this, cx| match reloaded {
+                Ok(()) => this.bytes_saved(&path, cx),
+                Err(err) => this.notify_error(format!("Cannot reload {path}: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The Details view that fits the Page.

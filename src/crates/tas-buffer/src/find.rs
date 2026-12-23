@@ -12,6 +12,20 @@ pub const FIND_CHUNK: u64 = 4 << 20;
 /// Overlap between steps: a match that starts in a step and is at most this long is found whole.
 /// A longer match can be cut at the overlap end.
 pub const MAX_MATCH_LEN: u64 = 64 << 10;
+/// [`Buffer::replace_all`] refuses more matches than this: their ranges are held in memory
+/// (16 bytes each, so 160 MB at the cap).
+pub const MAX_REPLACE: u64 = 10_000_000;
+
+/// What [`Buffer::replace_all`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replaced {
+    /// This many matches were replaced (0: none found).
+    Done(u64),
+    /// Canceled; the buffer is unchanged.
+    Canceled,
+    /// More than [`MAX_REPLACE`] matches; the buffer is unchanged.
+    TooMany,
+}
 
 /// A compiled search: a literal or a regex, case sensitive or not.
 /// `^` and `$` match at line starts and ends (`\n` or `\r\n`). Empty matches are skipped.
@@ -94,7 +108,8 @@ impl Buffer {
                     continue;
                 }
                 let stop = base + m.end() as u64;
-                if !on_match(start..stop) {
+                // A chunk can hold millions of matches: cancel is checked before each one too.
+                if cancel.load(Relaxed) || !on_match(start..stop) {
                     return false;
                 }
                 next = next.max(stop);
@@ -121,26 +136,46 @@ impl Buffer {
         .then_some(n)
     }
 
-    /// Replaces every match with the literal `replacement` as ONE undo step.
-    /// Returns the count, or `None` when canceled (the buffer is then unchanged).
-    /// Holds the match ranges in memory (16 bytes each) until the edit is applied.
+    /// Replaces every match with the literal `replacement` as ONE undo step and returns the count.
+    /// Holds the match ranges in memory (16 bytes each) until the edit is applied, so it refuses
+    /// more than [`MAX_REPLACE`] matches. On cancel or refusal the buffer is unchanged.
     pub fn replace_all(
         &mut self,
         query: &Query,
         replacement: &str,
         cancel: &AtomicBool,
         progress: impl FnMut(u64),
-    ) -> Option<u64> {
+    ) -> Replaced {
+        self.replace_all_capped(query, replacement, MAX_REPLACE, cancel, progress)
+    }
+
+    /// [`Buffer::replace_all`] with the cap as a parameter, for tests.
+    pub(crate) fn replace_all_capped(
+        &mut self,
+        query: &Query,
+        replacement: &str,
+        cap: u64,
+        cancel: &AtomicBool,
+        progress: impl FnMut(u64),
+    ) -> Replaced {
         let mut ranges = Vec::new();
-        if !self.find(query, 0, cancel, progress, |r| {
-            ranges.push(r);
-            true
-        }) {
-            return None;
+        let mut too_many = false;
+        let finished = self.find(query, 0, cancel, progress, |r| {
+            too_many = ranges.len() as u64 >= cap;
+            if !too_many {
+                ranges.push(r);
+            }
+            !too_many
+        });
+        if too_many {
+            return Replaced::TooMany;
+        }
+        if !finished {
+            return Replaced::Canceled;
         }
         if !ranges.is_empty() {
             self.replace_ranges(&ranges, replacement.as_bytes());
         }
-        Some(ranges.len() as u64)
+        Replaced::Done(ranges.len() as u64)
     }
 }
