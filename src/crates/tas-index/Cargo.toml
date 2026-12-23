@@ -1,0 +1,21 @@
+[package]
+name = "tas-index"
+description = "SQLite index of notes and code: links, backlinks, symbols, usages, search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tas-doc.workspace = true
+tas-syntax.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+blake3.workspace = true
+ignore.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile.workspace = true

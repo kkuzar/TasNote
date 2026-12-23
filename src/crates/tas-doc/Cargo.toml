@@ -1,0 +1,12 @@
+[package]
+name = "tas-doc"
+description = "Markdown (GFM) and AsciiDoc into one block tree, with links, tags, tasks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true

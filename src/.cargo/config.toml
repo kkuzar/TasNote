@@ -1,0 +1,3 @@
+# Resource limit for this Mac (see the project memory): at most 6 rustc jobs for each build.
+[build]
+jobs = 6

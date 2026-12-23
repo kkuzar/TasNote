@@ -1,0 +1,12 @@
+[package]
+name = "tas-syntax"
+description = "Tree-sitter symbols, references and outline for code files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true

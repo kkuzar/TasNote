@@ -1,0 +1,20 @@
+[package]
+name = "tas-app"
+description = "TasNote desktop app: the only crate that depends on GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tasnote"
+path = "src/main.rs"
+
+[dependencies]
+tas-workspace.workspace = true
+tas-doc.workspace = true
+tas-index.workspace = true
+tas-sync.workspace = true
+anyhow.workspace = true
