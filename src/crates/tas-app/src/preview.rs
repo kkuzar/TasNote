@@ -1,4 +1,4 @@
-//! Live preview: draws the `tas_doc` block tree with GPUI elements.
+//! The Live view (ModeChip "Live"): draws the `tas_doc` block tree with GPUI elements.
 //!
 //! The document is parsed on the background executor (see `TasApp::schedule_preview`);
 //! this module only lays out the result. Inline content is flattened into one string with
@@ -185,9 +185,9 @@ impl Ctx {
 pub fn render(app: &TasApp, window: &mut Window, cx: &mut Context<TasApp>) -> AnyElement {
     let theme = cx.theme().clone();
     let base_dir = app
-        .active_tab()
+        .active_entry()
         .zip(app.root())
-        .and_then(|(tab, root)| root.join(&tab.path).parent().map(PathBuf::from));
+        .and_then(|(entry, root)| root.join(&entry.path).parent().map(PathBuf::from));
     let ctx = Ctx {
         app: cx.weak_entity(),
         base_dir,
@@ -204,11 +204,10 @@ pub fn render(app: &TasApp, window: &mut Window, cx: &mut Context<TasApp>) -> An
         .id("preview")
         .size_full()
         .overflow_y_scroll()
-        .border_l_1()
-        .border_color(theme.border)
-        .p_4()
+        .px_8()
+        .py_4()
         .gap_3()
-        .text_sm()
+        .text_size(px(13.))
         .children(blocks)
         .into_any_element()
 }

@@ -1,4 +1,4 @@
-//! Security-scoped bookmarks: they keep access to a folder the user picked across launches of the
+//! Security-scoped bookmarks: they keep access to a folder or file the user picked across launches of the
 //! sandboxed (App Store) build. Outside the sandbox the same calls work and change nothing.
 
 #![allow(unsafe_code)]
@@ -12,9 +12,10 @@ mod imp {
     };
     use std::path::{Path, PathBuf};
 
-    /// A base64 bookmark of `folder`, or `None` if macOS refuses to make one.
-    pub fn create(folder: &Path) -> Option<String> {
-        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(folder.to_str()?), true);
+    /// A base64 bookmark of a folder or file, or `None` if macOS refuses to make one.
+    pub fn create(path: &Path) -> Option<String> {
+        let url =
+            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path.to_str()?), path.is_dir());
         let data = url
             .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
                 NSURLBookmarkCreationOptions::WithSecurityScope,

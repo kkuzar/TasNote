@@ -1,5 +1,5 @@
-//! Command palette: one modal with modes for Quick Open, Go to Symbol, Search,
-//! Go to Definition and Find Usages. Queries run on the background executor; the newest wins.
+//! The Command bar (⌘K): one input for files, symbols and definitions; the Stack list (⌘E) uses
+//! the same overlay. Queries run on the background executor; the newest wins.
 
 use crate::app::{Ws, lock};
 use gpui::{
@@ -18,16 +18,16 @@ const LIMIT: usize = 50;
 pub enum PaletteMode {
     QuickOpen,
     Symbols,
-    Search,
     /// Definitions of a name, asked from a file.
     Definitions(String, String),
-    Usages(String),
+    /// The open documents, most recent first.
+    Stack,
 }
 
 impl PaletteMode {
-    /// Definitions and usages query once by name; the input then filters the list.
+    /// The list is made once; the input then filters it.
     fn is_fixed(&self) -> bool {
-        matches!(self, Self::Definitions(..) | Self::Usages(_))
+        matches!(self, Self::Definitions(..) | Self::Stack)
     }
 }
 
@@ -49,7 +49,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn from_path(path: String) -> Self {
+    pub fn from_path(path: String) -> Self {
         Self {
             label: path.rsplit('/').next().unwrap_or(&path).to_owned(),
             detail: path.clone(),
@@ -127,17 +127,12 @@ fn run_query(ws: &Ws, mode: &PaletteMode, text: &str) -> Vec<Item> {
             .iter()
             .map(Item::from_symbol)
             .collect(),
-        PaletteMode::Search => ws
-            .search(text, LIMIT)
-            .iter()
-            .map(Item::from_location)
-            .collect(),
         PaletteMode::Definitions(name, from) => ws
             .definitions(name, Some(from))
             .iter()
             .map(Item::from_symbol)
             .collect(),
-        PaletteMode::Usages(name) => ws.usages(name).iter().map(Item::from_location).collect(),
+        PaletteMode::Stack => Vec::new(),
     }
 }
 
@@ -184,9 +179,8 @@ impl Palette {
         let placeholder = match &mode {
             PaletteMode::QuickOpen => "Open a file by name".to_owned(),
             PaletteMode::Symbols => "Go to symbol".to_owned(),
-            PaletteMode::Search => "Search in notes and code".to_owned(),
             PaletteMode::Definitions(name, _) => format!("Definitions of {name}"),
-            PaletteMode::Usages(name) => format!("Usages of {name}"),
+            PaletteMode::Stack => "Open documents".to_owned(),
         };
         self.mode = mode;
         self.fixed.clear();
@@ -197,11 +191,22 @@ impl Palette {
             input.set_placeholder(placeholder, window, cx);
             input.focus(window, cx);
         });
-        if self.mode.is_fixed() {
+        if self.mode == PaletteMode::Stack {
+            self.query_task = Task::ready(());
+        } else if self.mode.is_fixed() {
             self.fetch(String::new(), window, cx);
         } else {
             self.query(window, cx);
         }
+    }
+
+    /// The Stack list. The second row is selected, so ⌘E Enter goes back.
+    pub fn open_stack(&mut self, items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(PaletteMode::Stack, window, cx);
+        self.selected = usize::from(items.len() > 1);
+        self.items.clone_from(&items);
+        self.fixed = items;
+        cx.notify();
     }
 
     fn query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -324,7 +329,7 @@ impl Render for Palette {
             .child(
                 v_flex()
                     .id("palette")
-                    .w(px(640.))
+                    .w(px(680.))
                     .max_h(px(480.))
                     .bg(theme.popover)
                     .text_color(theme.popover_foreground)

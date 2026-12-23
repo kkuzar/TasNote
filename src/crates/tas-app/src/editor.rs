@@ -1,36 +1,173 @@
-//! Open files: one tab per file, each a gpui-component code editor with tree-sitter highlight.
+//! The open documents (one [`StackEntry`] per file) and the content of the Page.
 
 use crate::app::TasApp;
 use crate::save::{self, DiskHash};
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement as _,
+    Styled as _, Subscription, Window, px,
 };
-use gpui_component::input::{Editor, EditorState};
-use gpui_component::{ActiveTheme as _, h_flex};
+use gpui_component::input::{Editor, EditorState, Position};
 use tas_workspace::{FileKind, Workspace};
 
-pub struct Tab {
+/// What the Page shows. The big-file engine (tas-buffer) plugs in as a second variant.
+pub enum PageContent {
+    Text(Entity<EditorState>),
+}
+
+impl PageContent {
+    /// A copy of the whole text.
+    pub fn text(&self, cx: &App) -> String {
+        match self {
+            Self::Text(e) => e.read(cx).value().to_string(),
+        }
+    }
+
+    /// Size in bytes, without copying.
+    pub fn len(&self, cx: &App) -> usize {
+        match self {
+            Self::Text(e) => e.read(cx).text().len(),
+        }
+    }
+
+    pub fn set_text(&self, text: String, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| e.set_value(text, window, cx)),
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.focus_handle(cx).focus(window, cx),
+        }
+    }
+
+    /// 0-based line and column of the caret.
+    pub fn caret(&self, cx: &App) -> (u32, u32) {
+        match self {
+            Self::Text(e) => {
+                let pos = e.read(cx).cursor_position();
+                (pos.line, pos.character)
+            }
+        }
+    }
+
+    /// Moves the caret to the start of the 0-based `line`.
+    pub fn go_to_line(&self, line: u32, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| {
+                e.set_cursor_position(Position::new(line, 0), window, cx)
+            }),
+        }
+    }
+
+    pub fn word_at_caret(&self, cx: &App) -> Option<String> {
+        match self {
+            Self::Text(e) => {
+                let state = e.read(cx);
+                word_at(&state.value(), state.cursor())
+            }
+        }
+    }
+
+    /// The Page element; `locked` blocks typing.
+    pub fn element(&self, locked: bool) -> AnyElement {
+        match self {
+            Self::Text(e) => Editor::new(e)
+                .bordered(false)
+                .readonly(locked)
+                .h_full()
+                .line_height(px(crate::theme::PAGE_LINE_HEIGHT))
+                .into_any_element(),
+        }
+    }
+}
+
+/// The ModeChip: how the Page shows the document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModeChip {
+    #[default]
+    Text,
+    /// Notes render in place (Markdown and AsciiDoc only).
+    Live,
+}
+
+/// Line endings of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+    Mixed,
+}
+
+/// "UTF-8 · LF". Only UTF-8 files open, so the chip tells the BOM and the line ending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodingChip {
+    pub bom: bool,
+    pub ending: LineEnding,
+}
+
+/// Bytes scanned for line endings; enough to say what a file uses.
+const SCAN: usize = 64 * 1024;
+
+impl EncodingChip {
+    pub fn detect(text: &str) -> Self {
+        let head = &text.as_bytes()[..text.len().min(SCAN)];
+        let (mut lf, mut crlf) = (false, false);
+        let mut previous = 0;
+        for &byte in head {
+            if byte == b'\n' {
+                if previous == b'\r' {
+                    crlf = true;
+                } else {
+                    lf = true;
+                }
+            }
+            previous = byte;
+        }
+        let ending = match (lf, crlf) {
+            (true, true) => LineEnding::Mixed,
+            (false, true) => LineEnding::CrLf,
+            _ => LineEnding::Lf,
+        };
+        Self {
+            bom: text.starts_with('\u{feff}'),
+            ending,
+        }
+    }
+
+    pub fn label(self) -> String {
+        let bom = if self.bom { " BOM" } else { "" };
+        let ending = match self.ending {
+            LineEnding::Lf => "LF",
+            LineEnding::CrLf => "CRLF",
+            LineEnding::Mixed => "Mixed",
+        };
+        format!("UTF-8{bom} · {ending}")
+    }
+}
+
+/// One document of the Stack.
+pub struct StackEntry {
     /// Path relative to the root.
     pub path: String,
     pub kind: FileKind,
-    pub editor: Entity<EditorState>,
+    pub page: PageContent,
+    pub mode: ModeChip,
+    pub encoding: EncodingChip,
     pub dirty: bool,
-    /// Counts edits, so a save that finishes after a newer edit keeps the tab dirty.
+    /// Counts edits, so a save that finishes after a newer edit keeps the document dirty.
     pub version: u64,
     pub disk_hash: DiskHash,
-    /// The file on disk differs from `disk_hash` while the tab has unsaved edits.
-    pub changed_on_disk: bool,
     _subscription: Subscription,
 }
 
-impl Tab {
+impl StackEntry {
     pub fn new(path: String, text: &str, window: &mut Window, cx: &mut Context<TasApp>) -> Self {
         let kind = Workspace::file_kind(&path);
         let prose = kind.doc_format.is_some();
         let language = kind.language.clone();
         let disk_hash = DiskHash::new(save::hash(text).into());
+        let encoding = EncodingChip::detect(text);
         let text = text.to_owned();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -46,76 +183,19 @@ impl Tab {
         Self {
             path,
             kind,
-            editor,
+            page: PageContent::Text(editor),
+            mode: ModeChip::Text,
+            encoding,
             dirty: false,
             version: 0,
             disk_hash,
-            changed_on_disk: false,
             _subscription: subscription,
         }
     }
 
-    pub fn title(&self) -> &str {
+    pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
-}
-
-pub fn render_editor(tab: &Tab) -> impl IntoElement {
-    Editor::new(&tab.editor).bordered(false).h_full()
-}
-
-pub fn render_tab_bar(app: &TasApp, cx: &mut Context<TasApp>) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .id("tabs")
-        .h(px(32.))
-        .flex_none()
-        .overflow_x_scroll()
-        .bg(theme.tab_bar)
-        .border_b_1()
-        .border_color(theme.border)
-        .children(app.tabs.iter().enumerate().map(|(ix, tab)| {
-            let active = app.active == Some(ix);
-            h_flex()
-                .id(("tab", ix))
-                .h_full()
-                .px_3()
-                .gap_2()
-                .text_sm()
-                .border_r_1()
-                .border_color(theme.border)
-                .when(active, |this| {
-                    this.bg(theme.tab_active)
-                        .text_color(theme.tab_active_foreground)
-                })
-                .when(!active, |this| this.text_color(theme.tab_foreground))
-                .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
-                .when(tab.changed_on_disk, |this| {
-                    this.child(div().text_color(theme.warning).child("⚠ changed on disk"))
-                })
-                .child(tab.title().to_owned())
-                .child(
-                    div()
-                        .id(("close", ix))
-                        .w(px(14.))
-                        .text_color(theme.muted_foreground)
-                        .hover(|s| s.text_color(theme.foreground))
-                        .child(if tab.dirty { "●" } else { "×" })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(ix, window, cx)
-                        })),
-                )
-        }))
-}
-
-/// The tab to show after closing tab `closed`, with `remaining` tabs left.
-pub fn next_active(active: Option<usize>, closed: usize, remaining: usize) -> Option<usize> {
-    if remaining == 0 {
-        return None;
-    }
-    let active = active.unwrap_or(0);
-    Some(if active > closed { active - 1 } else { active }.min(remaining - 1))
 }
 
 /// The identifier (`[A-Za-z0-9_]`, not starting with a digit) at byte `offset`, if any.
@@ -155,11 +235,15 @@ mod tests {
     }
 
     #[test]
-    fn active_tab_after_close() {
-        assert_eq!(next_active(Some(0), 0, 0), None);
-        assert_eq!(next_active(Some(2), 2, 2), Some(1));
-        assert_eq!(next_active(Some(2), 0, 2), Some(1));
-        assert_eq!(next_active(Some(0), 1, 2), Some(0));
-        assert_eq!(next_active(Some(1), 1, 3), Some(1));
+    fn encoding_and_line_endings() {
+        let label = |text| EncodingChip::detect(text).label();
+        assert_eq!(label(""), "UTF-8 · LF");
+        assert_eq!(label("a\nb\n"), "UTF-8 · LF");
+        assert_eq!(label("a\r\nb\r\n"), "UTF-8 · CRLF");
+        assert_eq!(label("a\r\nb\n"), "UTF-8 · Mixed");
+        assert_eq!(label("\u{feff}a\r\n"), "UTF-8 BOM · CRLF");
+        // Only the head is scanned.
+        let long = format!("{}\r\n", "a\n".repeat(SCAN));
+        assert_eq!(EncodingChip::detect(&long).ending, LineEnding::Lf);
     }
 }
