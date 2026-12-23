@@ -6361,6 +6361,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tas-buffer"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memchr",
+ "memmap2",
+ "regex",
+ "tempfile",
+]
+
+[[package]]
 name = "tas-doc"
 version = "0.1.0"
 dependencies = [

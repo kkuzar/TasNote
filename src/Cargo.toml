@@ -21,6 +21,10 @@ toml = "0.9"
 blake3 = "1"
 ignore = "0.4"
 tempfile = "3"
+libc = "0.2"
+memchr = "2"
+memmap2 = "0.9"
+regex = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
