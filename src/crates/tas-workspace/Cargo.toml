@@ -1,0 +1,23 @@
+[package]
+name = "tas-workspace"
+description = "Open folder, mode, background indexing, commands and events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tas-doc.workspace = true
+tas-syntax.workspace = true
+tas-index.workspace = true
+tas-sync.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+ignore.workspace = true
+notify = "9"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -4,6 +4,18 @@ Status: draft, 2026-12-23. Branch `feature/first-gui-attempt`.
 
 This plan changes the UI decision of `TasNote-Product-Design-Proposal.md`. The proposal used a Swift shell with a Tiptap editor in WKWebView. This plan uses **one Rust process that draws with GPUI**. The other decisions of the proposal stay: local files are the source of truth, Markdown and AsciiDoc and Mermaid are first-class, the user brings the sync backend, Loro is the CRDT, plugins run in WASM. `rscode-findings.md` gives the lessons from RSCode that this plan uses.
 
+## 0. Decisions for v0.1.0 (2026-12-23)
+
+These decisions replace the text below where they differ:
+
+- **GPUI source**: `gpui` 0.3.0 and `gpui-component` 1.1.0 from crates.io, not a git pin of gpui-fast. gpui-component gives the code editor (native tree-sitter grammars), tree, tabs and dialogs.
+- **Crates**: `tas-doc`, `tas-syntax`, `tas-index`, `tas-sync`, `tas-workspace`, `tas-app`. The UI lives in `tas-app`. **Only `tas-app` depends on GPUI.** Platform code (Keychain, WKWebView for Mermaid) is in `tas-app` too.
+- **Markdown parser**: `markdown` (markdown-rs) instead of comrak. It is CommonMark and GFM compliant, and gpui-component uses it, so the app has one parser. markdown-rs 1.0 panics on some rare inputs; `tas-doc` catches the panic and falls back.
+- **AsciiDoc parser**: a small line-based parser in `tas-doc` instead of asciidork (asciidork-parser 0.38 panics in many places). No `include::`, conditionals or attribute references in v0.1.0.
+- **Sync merge**: v0.1.0 uses newest-wins plus conflict copies. Loro merge for notes comes in v0.2.
+- **Distribution**: Developer ID signed and notarized DMG first. The App Store build (sandbox entitlements, `.pkg`, validation) is a second track that does not block the release. See `docs/release.md`.
+- **CI**: only the self-hosted runner `studio` on the Mac Studio. No GitHub-hosted runners.
+
 ## 1. What we make
 
 TasNote is one app with two modes:
@@ -236,14 +248,13 @@ flowchart TB
 The bucket holds only ciphertext. The server cannot read file names, sizes of single files or content.
 
 ```text
-<bucket>/<vault-id>/
-  keys.bin                 vault key, wrapped by the passphrase key and each device key
-  manifest/<device>/<seq>  encrypted change log of a device
-  objects/<hash-prefix>/<hash>   encrypted content chunks, content-addressed
-  crdt/<doc-id>/<seq>      encrypted Loro updates for notes
+<bucket>/<prefix>/
+  keys.json                vault key, wrapped by the Argon2id passphrase key
+  manifest/<device>.bin    encrypted map of path to file entry (chunks, size, mtime, Lamport version, tombstone)
+  objects/<keyed-hash>     encrypted FastCDC chunks, content-addressed
 ```
 
-- **Keys**: a random 256-bit vault key. A passphrase makes a key with Argon2id. That key wraps the vault key. Each device also wraps it with a device key in the keychain. A new device needs the passphrase one time.
+- **Keys**: a random 256-bit vault key. A passphrase makes a key with Argon2id. That key wraps the vault key. The app keeps the passphrase in the keychain, so a device asks for it one time.
 - **Encryption**: XChaCha20-Poly1305 for each object, random nonce, the object path as associated data.
 - **Names**: the plaintext path is inside the encrypted manifest. The object name is a keyed hash of the content.
 - **Chunks**: content-defined chunking (FastCDC), so a small edit in a large file uploads one chunk.

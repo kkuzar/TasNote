@@ -1,0 +1,37 @@
+[package]
+name = "tas-sync"
+description = "End-to-end encrypted sync of a vault to object storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+ignore.workspace = true
+opendal = { version = "0.60", default-features = false, features = [
+    "services-s3",
+    "services-fs",
+    "http-transport-reqwest",
+    "executors-tokio",
+    "layers-retry",
+    "layers-timeout",
+] }
+# opendal has no feature of its own for the default request-signing crypto when its defaults are off.
+opendal-core = { version = "0.60", default-features = false, features = ["reqsign-default-crypto"] }
+tokio = { version = "1", features = ["rt", "time"] }
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+fastcdc = "5"
+base64 = "0.22"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

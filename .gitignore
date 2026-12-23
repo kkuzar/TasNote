@@ -60,3 +60,11 @@ fastlane/report.xml
 fastlane/Preview.html
 fastlane/screenshots/**/*.png
 fastlane/test_output
+
+# Rust
+/src/target
+**/*.rs.bk
+/dist
+
+# TasNote index and state of the sample vault
+/example/.tasnote/

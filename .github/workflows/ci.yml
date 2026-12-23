@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Private repository: the owner's Mac only, never a paid GitHub runner.
+    runs-on: [self-hosted, studio]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check free disk space
+        run: |
+          : "${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR in the runner .env}"
+          mkdir -p "$CARGO_TARGET_DIR"
+          free_kb=$(df -Pk "$CARGO_TARGET_DIR" | awk 'NR==2 { print $4 }')
+          echo "Free: $((free_kb / 1048576)) GB"
+          [ "$free_kb" -ge $((20 * 1048576)) ] || { echo "::error::Less than 20 GB free on the target volume"; exit 1; }
+
+      - name: Format, lint, test
+        working-directory: src
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Prune incremental cache
+        if: always()
+        run: |
+          [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ] || exit 0
+          size_kb=$(du -sk "$CARGO_TARGET_DIR" | cut -f1)
+          echo "Target directory: $((size_kb / 1048576)) GB"
+          if [ "$size_kb" -gt $((15 * 1048576)) ]; then rm -rf "$CARGO_TARGET_DIR/debug/incremental"; fi

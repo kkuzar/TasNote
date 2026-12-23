@@ -1,0 +1,28 @@
+= TasNote Guide
+:status: draft
+
+TasNote reads *AsciiDoc* too. See xref:Welcome.adoc[] or the Markdown notes.
+
+== Shortcuts
+
+* ⌘P quick open
+* ⌘T go to symbol
+* F12 go to definition
+* ⇧F12 find usages
+
+NOTE: AsciiDoc admonitions show as callouts.
+
+[source,python]
+----
+from stats import mean
+print(mean([1, 2, 3]))
+----
+
+[mermaid]
+----
+sequenceDiagram
+    participant U as User
+    participant T as TasNote
+    U->>T: Open folder
+    T-->>U: Tree, editor, preview
+----
