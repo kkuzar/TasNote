@@ -68,3 +68,4 @@ fastlane/test_output
 
 # TasNote index and state of the sample vault
 /example/.tasnote/
+/.aws_test

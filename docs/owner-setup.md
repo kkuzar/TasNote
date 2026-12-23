@@ -6,8 +6,8 @@ Do them in this order. After each step, tell Claude "done: step N".
 | Step | What | Blocks v0.1.0? |
 |---|---|---|
 | 1 | Notary credentials in the Keychain | Done (profile `tasnote-notary`, key `TYTMGPQPML`) |
-| 2 | 7 GitHub secrets for the release workflow | Yes, for a release from CI |
-| 3 | AWS user `tasnote-cli` and the profile `tasnote` | No, but real S3 is untested until then |
+| 2 | 7 GitHub secrets for the release workflow | Done |
+| 3 | AWS user `tasnote-cli` and the profile `tasnote` | Done (bucket `tasnote-test-s3` in eu-west-1, real S3 test passed) |
 | 4 | New Developer ID Application certificate | Not now. Do it before 2027-02-01 |
 | 5 | App Store items | No |
 
