@@ -1,5 +1,7 @@
+use super::BEFORE_REPLACE;
 use crate::*;
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 const SECRET: &str = "TOP-SECRET-ferret-4711";
@@ -287,6 +289,92 @@ fn small_edit_in_a_large_file_uploads_few_chunks() {
     assert!((1..=3).contains(&added), "{added} new chunks");
     b.sync();
     assert!(fs::read(b.dir.path().join("big.bin")).unwrap() == data);
+}
+
+/// Writes `data` of the same length and restores the modification time, like `cp -p`.
+fn save_keeping_mtime(path: &Path, data: &str) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), data.len() as u64);
+    fs::write(path, data).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(before.modified().unwrap()).unwrap();
+}
+
+/// `a` and `b` hold `x` = "base", and both have recorded its stamp.
+fn synced_pair() -> (TempDir, Device, Device) {
+    let (bucket, a, b) = pair();
+    a.write("x", "base");
+    a.sync();
+    b.sync();
+    b.sync();
+    (bucket, a, b)
+}
+
+#[test]
+fn save_during_a_download_is_kept() {
+    let (_bucket, a, b) = synced_pair();
+    a.write("x", "from a");
+    a.sync();
+    BEFORE_REPLACE.set(Some(|path| fs::write(path, "saved meanwhile").unwrap()));
+    assert_eq!(b.sync(), SyncReport::default());
+    assert_eq!(b.read("x"), "saved meanwhile");
+    assert_eq!(
+        fs::read_dir(b.dir.path().join(".tasnote/tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let report = b.sync();
+    assert_eq!(report.conflicts, ["x (conflict a)"]);
+    assert_eq!(b.read("x"), "saved meanwhile");
+    assert_eq!(b.read("x (conflict a)"), "from a");
+}
+
+#[test]
+fn file_created_during_a_download_is_kept() {
+    let (_bucket, a, b) = pair();
+    a.write("x", "from a");
+    a.sync();
+    BEFORE_REPLACE.set(Some(|path| fs::write(path, "new here").unwrap()));
+    assert_eq!(b.sync(), SyncReport::default());
+    assert_eq!(b.read("x"), "new here");
+}
+
+#[test]
+fn edit_that_keeps_size_and_mtime_is_uploaded() {
+    let (_bucket, a, b) = synced_pair();
+    save_keeping_mtime(&b.dir.path().join("x"), "edit");
+    assert_eq!(b.sync().uploaded, ["x"]);
+    assert_eq!(a.sync().downloaded, ["x"]);
+    assert_eq!(a.read("x"), "edit");
+}
+
+#[test]
+fn edit_that_keeps_size_and_mtime_is_not_overwritten() {
+    for remote in [Some("from a"), None] {
+        let (_bucket, a, b) = synced_pair();
+        match remote {
+            Some(data) => a.write("x", data),
+            None => fs::remove_file(a.dir.path().join("x")).unwrap(),
+        }
+        a.sync();
+        save_keeping_mtime(&b.dir.path().join("x"), "edit");
+        let report = b.sync();
+        assert_eq!(b.read("x"), "edit");
+        assert!(report.deleted_local.is_empty() && report.downloaded.is_empty());
+        assert_eq!(report.conflicts.len(), usize::from(remote.is_some()));
+    }
+}
+
+#[test]
+fn state_without_stamps_is_hashed_again() {
+    let (_bucket, _a, b) = synced_pair();
+    let path = b.dir.path().join(".tasnote/sync-state.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(state.as_object_mut().unwrap().remove("stats").is_some());
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    save_keeping_mtime(&b.dir.path().join("x"), "edit");
+    assert_eq!(b.sync().uploaded, ["x"]);
 }
 
 #[test]

@@ -12,6 +12,23 @@ pub(super) struct Local {
     pub(super) size: u64,
     pub(super) mtime_ms: i64,
     pub(super) hash: String,
+    pub(super) stamp: Option<Stamp>,
+}
+
+/// Inode and change time (seconds, nanoseconds). Tools such as `rsync -a`, `cp -p` and `touch -r`
+/// keep size and modification time, but cannot keep these.
+pub(super) type Stamp = (u64, i64, i64);
+
+#[cfg(unix)]
+fn stamp(meta: &fs::Metadata) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.ino(), meta.ctime(), meta.ctime_nsec()))
+}
+
+/// Without a stamp every file is hashed on every run.
+#[cfg(not(unix))]
+fn stamp(_meta: &fs::Metadata) -> Option<Stamp> {
+    None
 }
 
 /// Which paths do not sync.
@@ -81,7 +98,12 @@ pub(super) fn millis(time: SystemTime) -> i64 {
 }
 
 /// Every syncable file. Any walk error fails the run: an unread folder is not a deleted folder.
-pub(super) fn scan(root: &Path, skip: &Skip, base: &Files) -> io::Result<BTreeMap<String, Local>> {
+pub(super) fn scan(
+    root: &Path,
+    skip: &Skip,
+    base: &Files,
+    stats: &BTreeMap<String, Stamp>,
+) -> io::Result<BTreeMap<String, Local>> {
     let (filter, base_dir) = (skip.clone(), root.to_path_buf());
     let walk = ignore::WalkBuilder::new(root)
         .standard_filters(false)
@@ -104,9 +126,14 @@ pub(super) fn scan(root: &Path, skip: &Skip, base: &Files) -> io::Result<BTreeMa
         };
         let meta = entry.metadata().map_err(io::Error::other)?;
         let (size, mtime_ms) = (meta.len(), millis(meta.modified()?));
-        let unchanged = base
-            .get(&rel)
-            .filter(|b| !b.deleted && b.size == size && b.mtime_ms == mtime_ms);
+        let stamp = stamp(&meta);
+        let unchanged = base.get(&rel).filter(|b| {
+            !b.deleted
+                && b.size == size
+                && b.mtime_ms == mtime_ms
+                && stamp.is_some()
+                && stats.get(&rel) == stamp.as_ref()
+        });
         let hash = match unchanged {
             Some(b) => b.hash.clone(),
             None => hash_file(entry.path())?,
@@ -117,6 +144,7 @@ pub(super) fn scan(root: &Path, skip: &Skip, base: &Files) -> io::Result<BTreeMa
                 size,
                 mtime_ms,
                 hash,
+                stamp,
             },
         );
     }
@@ -141,7 +169,7 @@ fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 /// True if `rel` can be replaced or removed: it is still what the scan saw, and no parent is a
-/// symlink or a file.
+/// symlink or a file. Reads the whole file: the last guard against losing an edit.
 pub(super) fn untouched(root: &Path, rel: &str, seen: Option<&Local>) -> bool {
     let path = root.join(rel);
     let parents_ok = path
@@ -150,8 +178,15 @@ pub(super) fn untouched(root: &Path, rel: &str, seen: Option<&Local>) -> bool {
         .take_while(|p| *p != root)
         .all(|p| fs::symlink_metadata(p).map_or(true, |m| m.is_dir()));
     let file_ok = match (fs::symlink_metadata(&path), seen) {
+        // Hash first, then stat again, so that a save during the hashing is seen too.
         (Ok(m), Some(l)) => {
-            m.is_file() && m.len() == l.size && m.modified().is_ok_and(|t| millis(t) == l.mtime_ms)
+            m.is_file()
+                && hash_file(&path).is_ok_and(|h| h == l.hash)
+                && fs::symlink_metadata(&path).is_ok_and(|m| {
+                    m.len() == l.size
+                        && m.modified().is_ok_and(|t| millis(t) == l.mtime_ms)
+                        && stamp(&m) == l.stamp
+                })
         }
         (Err(e), None) => e.kind() == io::ErrorKind::NotFound,
         _ => false,

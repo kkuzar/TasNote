@@ -18,6 +18,12 @@ const CHUNK_MIN: usize = 16 * 1024;
 const CHUNK_AVG: usize = 64 * 1024;
 const CHUNK_MAX: usize = 256 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once, between a finished download and the check before its rename.
+    static BEFORE_REPLACE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 /// What one device knows about one path.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Entry {
@@ -49,6 +55,10 @@ type Files = BTreeMap<String, Entry>;
 struct State {
     vault: String,
     files: Files,
+    /// Local only, never in a manifest: the stamp of each file that holds the content in `files`.
+    /// A path without one is hashed again.
+    #[serde(default)]
+    stats: BTreeMap<String, Stamp>,
 }
 
 enum Action {
@@ -165,7 +175,7 @@ impl Engine {
                 remote.insert(path.clone(), entry.clone());
             }
         }
-        let local = scan(root, &skip, &state.files)?;
+        let local = scan(root, &skip, &state.files, &state.stats)?;
 
         let paths: BTreeSet<&String> = local
             .keys()
@@ -217,8 +227,11 @@ impl Engine {
                     }
                 }
                 Action::Download(mut entry) => {
-                    if untouched(root, path, here) {
-                        entry.mtime_ms = self.download(root, path, &entry)?;
+                    // Checked here to save the transfer, and by `download` before the rename.
+                    if untouched(root, path, here)
+                        && let Some(mtime_ms) = self.download(root, path, &entry, here)?
+                    {
+                        entry.mtime_ms = mtime_ms;
                         next.insert(path.clone(), entry);
                         report.downloaded.push(path.clone());
                     }
@@ -232,7 +245,10 @@ impl Engine {
                     };
                     let (copy, exists) = conflict_path(root, path, &theirs, taken)?;
                     if !exists {
-                        let mtime_ms = self.download(root, &copy, &theirs)?;
+                        // A file appeared under that name: leave the path for the next run.
+                        let Some(mtime_ms) = self.download(root, &copy, &theirs, None)? else {
+                            continue;
+                        };
                         let previous = next.get(&copy).into_iter().chain(remote.get(&copy));
                         let entry = Entry {
                             mtime_ms,
@@ -257,9 +273,16 @@ impl Engine {
             let sealed = self.keys.seal(&key, &to_json(&next)?)?;
             self.put(&key, sealed)?;
         }
+        // Downloaded files get no stamp: the next run hashes them once.
+        let stats = local
+            .iter()
+            .filter(|(path, l)| next.get(*path).is_some_and(|e| e.hash == l.hash))
+            .filter_map(|(path, l)| Some((path.clone(), l.stamp?)))
+            .collect();
         let state = State {
             vault: self.keys.vault_id.clone(),
             files: next,
+            stats,
         };
         write_atomic(root, &root.join(STATE_PATH), &to_json(&state)?)?;
         Ok(report)
@@ -320,8 +343,15 @@ impl Engine {
         Ok(entry)
     }
 
-    /// Writes `entry` to `root/rel` through a temporary file. Returns the new modification time.
-    fn download(&self, root: &Path, rel: &str, entry: &Entry) -> Result<i64, SyncError> {
+    /// Writes `entry` to `root/rel` through a temporary file. Returns the new modification time,
+    /// or `None` if `rel` is no longer what the scan `seen` and was left alone.
+    fn download(
+        &self,
+        root: &Path,
+        rel: &str,
+        entry: &Entry,
+        seen: Option<&Local>,
+    ) -> Result<Option<i64>, SyncError> {
         let target = root.join(rel);
         let tmp = temp_path(root)?;
         let result = (|| {
@@ -344,13 +374,21 @@ impl Engine {
                 out.set_permissions(old.permissions())?;
             }
             let mtime = millis(out.metadata()?.modified()?);
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_REPLACE.take() {
+                hook(&target);
+            }
+            // The transfer takes time: the user may have saved in the meantime.
+            if !untouched(root, rel, seen) {
+                return Ok(None);
+            }
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::rename(&tmp, &target)?;
-            Ok(mtime)
+            Ok(Some(mtime))
         })();
-        if result.is_err() {
+        if !matches!(result, Ok(Some(_))) {
             let _ = fs::remove_file(&tmp);
         }
         result
