@@ -71,7 +71,7 @@ pub struct SyncReport {
 pub struct SyncOptions {
     /// Stable id of this device (stored in `.tasnote/device`).
     pub device: String,
-    /// Paths (relative, `/`) to skip, in addition to `.git/`, `.tasnote/`, `target/`, `node_modules/`.
+    /// Gitignore-style patterns of paths (relative, `/`) to skip, in addition to `.git/`, `.tasnote/`, `target/`, `node_modules/`.
     pub exclude: Vec<String>,
 }
 

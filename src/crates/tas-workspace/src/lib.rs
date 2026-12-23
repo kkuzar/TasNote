@@ -106,6 +106,9 @@ pub struct Config {
     /// Command for "open in another IDE": `code`, `zed`, `xcode`, or a URL template with `{path}` and `{line}`.
     #[serde(default)]
     pub external_editor: Option<String>,
+    /// Gitignore-style patterns (globs) of paths that do not sync.
+    #[serde(default)]
+    pub sync_exclude: Vec<String>,
     #[serde(default)]
     pub index: IndexConfig,
 }

@@ -124,7 +124,8 @@ fn load_config(root: &Path) -> anyhow::Result<Config> {
 }
 
 /// IDE mode when the root has a build manifest or an Xcode project, or when it is a git
-/// repository with more code files than notes (first 2000 entries, 4 levels). Else notebook.
+/// repository with more code files than notes (first 5000 entries, 6 levels, so code under
+/// `src/crates/x/src` counts). Else notebook.
 fn detect_mode(root: &Path) -> Mode {
     const MANIFESTS: [&str; 6] = [
         "Cargo.toml",
@@ -152,10 +153,10 @@ fn detect_mode(root: &Path) -> Mode {
     }
     let (mut code, mut notes) = (0, 0);
     let walk = ignore::WalkBuilder::new(root)
-        .max_depth(Some(4))
+        .max_depth(Some(6))
         .filter_entry(|e| !HIDDEN.iter().any(|h| e.file_name() == *h))
         .build();
-    for entry in walk.flatten().take(2000) {
+    for entry in walk.flatten().take(5000) {
         if entry.file_type().is_some_and(|t| t.is_file()) {
             let kind = file_kind(&entry.path().to_string_lossy());
             if kind.doc_format.is_some() {
@@ -358,17 +359,20 @@ fn index_saved(shared: &Shared, rel: &str, content: &str) {
     }
 }
 
+fn sync_options(device: String, config: &Config) -> tas_sync::SyncOptions {
+    tas_sync::SyncOptions {
+        device,
+        exclude: config.sync_exclude.clone(),
+    }
+}
+
 fn run_sync(
     shared: &Arc<Shared>,
     backend: &BackendConfig,
-    device: String,
+    options: tas_sync::SyncOptions,
     credentials: &Credentials,
     passphrase: &str,
 ) -> Result<SyncSummary, String> {
-    let options = tas_sync::SyncOptions {
-        device,
-        exclude: Vec::new(),
-    };
     let report = tas_sync::Vault::connect(backend, credentials, passphrase)
         .and_then(|vault| vault.sync(&shared.root, &options))
         .map_err(|e| e.to_string())?;
@@ -608,8 +612,9 @@ impl Service {
 
     pub(crate) fn sync_now(&self, credentials: Credentials, passphrase: String) {
         let shared = Arc::clone(&self.shared);
-        let backend = self.config().sync;
-        let device = self.device.clone();
+        let config = self.config();
+        let options = sync_options(self.device.clone(), &config);
+        let backend = config.sync;
         std::thread::spawn(move || {
             let result = match backend {
                 None => Err("sync is not configured".to_owned()),
@@ -617,7 +622,7 @@ impl Service {
                     Err("a sync is already running".to_owned())
                 }
                 Some(backend) => {
-                    let result = run_sync(&shared, &backend, device, &credentials, &passphrase);
+                    let result = run_sync(&shared, &backend, options, &credentials, &passphrase);
                     shared.syncing.store(false, Ordering::SeqCst);
                     result
                 }

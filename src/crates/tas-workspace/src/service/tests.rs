@@ -74,6 +74,18 @@ fn mode_detection() {
         assert_eq!(mode(&[manifest]), Mode::Ide, "{manifest}");
     }
     assert_eq!(mode(&[".git/HEAD", "a.rs", "b.py", "r.md"]), Mode::Ide);
+    // Code five levels down (src/crates/x/src) still counts against notes near the top.
+    let deep = [
+        ".git/HEAD",
+        "README.md",
+        "docs/a.md",
+        "docs/b.md",
+        "src/crates/x/src/a.rs",
+        "src/crates/x/src/b.rs",
+        "src/crates/y/src/c.rs",
+        "src/crates/y/src/d.rs",
+    ];
+    assert_eq!(mode(&deep), Mode::Ide);
     assert_eq!(mode(&[".git/HEAD", "a.rs", "b.md", "c.md"]), Mode::Notebook);
 }
 
@@ -255,6 +267,7 @@ fn config_roundtrip() {
         }),
         sync_interval_minutes: 5,
         external_editor: Some("zed".into()),
+        sync_exclude: vec!["*.tmp".into()],
         index: IndexConfig {
             max_file_bytes: 1024,
             exclude: vec!["vendor/".into()],
@@ -300,6 +313,49 @@ fn sync_without_config_fails() {
     let (ws, rx) = opened(&dir);
     ws.sync_now(Credentials::default(), "p".into());
     assert_eq!(finished(&rx), Err("sync is not configured".to_owned()));
+}
+
+#[test]
+fn sync_exclude_reaches_the_sync_and_keeps_paths_local() {
+    let config = Config {
+        sync_exclude: vec!["*.tmp".into(), "private/".into()],
+        ..Config::default()
+    };
+    assert_eq!(
+        sync_options("d".into(), &config).exclude,
+        config.sync_exclude
+    );
+    assert!(
+        sync_options("d".into(), &Config::default())
+            .exclude
+            .is_empty()
+    );
+    // A config file from before the field still loads.
+    let old: Config = toml::from_str("sync_interval_minutes = 1").unwrap();
+    assert!(old.sync_exclude.is_empty());
+
+    let bucket = tempfile::tempdir().unwrap();
+    let config = Config {
+        sync: Some(BackendConfig::Fs {
+            root: bucket.path().to_str().unwrap().to_owned(),
+        }),
+        ..config
+    };
+    let (one, two) = (
+        folder(&["note.md", "scratch.tmp", "private/key.md"]),
+        folder(&[]),
+    );
+    let (a, a_rx) = opened(&one);
+    a.set_config(config.clone()).unwrap();
+    a.sync_now(Credentials::default(), "secret".into());
+    assert_eq!(finished(&a_rx).unwrap().uploaded, 1);
+    let (b, b_rx) = opened(&two);
+    b.set_config(config).unwrap();
+    b.sync_now(Credentials::default(), "secret".into());
+    assert_eq!(finished(&b_rx).unwrap().downloaded, 1);
+    assert!(two.path().join("note.md").exists());
+    assert!(!two.path().join("scratch.tmp").exists());
+    assert!(!two.path().join("private").exists());
 }
 
 #[test]
