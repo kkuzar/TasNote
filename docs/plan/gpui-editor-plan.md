@@ -10,7 +10,8 @@ These decisions replace the text below where they differ:
 
 - **GPUI source**: `gpui` 0.3.0 and `gpui-component` 1.1.0 from crates.io, not a git pin of gpui-fast. gpui-component gives the code editor (native tree-sitter grammars), tree, tabs and dialogs.
 - **Crates**: `tas-doc`, `tas-syntax`, `tas-index`, `tas-sync`, `tas-workspace`, `tas-app`. The UI lives in `tas-app`. **Only `tas-app` depends on GPUI.** Platform code (Keychain, WKWebView for Mermaid) is in `tas-app` too.
-- **Markdown parser**: `markdown` (markdown-rs) instead of comrak. It is CommonMark and GFM compliant, and gpui-component uses it, so the app has one parser.
+- **Markdown parser**: `markdown` (markdown-rs) instead of comrak. It is CommonMark and GFM compliant, and gpui-component uses it, so the app has one parser. markdown-rs 1.0 panics on some rare inputs; `tas-doc` catches the panic and falls back.
+- **AsciiDoc parser**: a small line-based parser in `tas-doc` instead of asciidork (asciidork-parser 0.38 panics in many places). No `include::`, conditionals or attribute references in v0.1.0.
 - **Sync merge**: v0.1.0 uses newest-wins plus conflict copies. Loro merge for notes comes in v0.2.
 - **Distribution**: Developer ID signed and notarized DMG first. The App Store build (sandbox entitlements, `.pkg`, validation) is a second track that does not block the release. See `docs/release.md`.
 - **CI**: only the self-hosted runner `studio` on the Mac Studio. No GitHub-hosted runners.
