@@ -247,14 +247,13 @@ flowchart TB
 The bucket holds only ciphertext. The server cannot read file names, sizes of single files or content.
 
 ```text
-<bucket>/<vault-id>/
-  keys.bin                 vault key, wrapped by the passphrase key and each device key
-  manifest/<device>/<seq>  encrypted change log of a device
-  objects/<hash-prefix>/<hash>   encrypted content chunks, content-addressed
-  crdt/<doc-id>/<seq>      encrypted Loro updates for notes
+<bucket>/<prefix>/
+  keys.json                vault key, wrapped by the Argon2id passphrase key
+  manifest/<device>.bin    encrypted map of path to file entry (chunks, size, mtime, Lamport version, tombstone)
+  objects/<keyed-hash>     encrypted FastCDC chunks, content-addressed
 ```
 
-- **Keys**: a random 256-bit vault key. A passphrase makes a key with Argon2id. That key wraps the vault key. Each device also wraps it with a device key in the keychain. A new device needs the passphrase one time.
+- **Keys**: a random 256-bit vault key. A passphrase makes a key with Argon2id. That key wraps the vault key. The app keeps the passphrase in the keychain, so a device asks for it one time.
 - **Encryption**: XChaCha20-Poly1305 for each object, random nonce, the object path as associated data.
 - **Names**: the plaintext path is inside the encrypted manifest. The object name is a keyed hash of the content.
 - **Chunks**: content-defined chunking (FastCDC), so a small edit in a large file uploads one chunk.
