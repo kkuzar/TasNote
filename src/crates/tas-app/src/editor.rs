@@ -1,6 +1,7 @@
 //! Open files: one tab per file, each a gpui-component code editor with tree-sitter highlight.
 
 use crate::app::TasApp;
+use crate::save::{self, DiskHash};
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
@@ -18,6 +19,9 @@ pub struct Tab {
     pub dirty: bool,
     /// Counts edits, so a save that finishes after a newer edit keeps the tab dirty.
     pub version: u64,
+    pub disk_hash: DiskHash,
+    /// The file on disk differs from `disk_hash` while the tab has unsaved edits.
+    pub changed_on_disk: bool,
     _subscription: Subscription,
 }
 
@@ -26,6 +30,7 @@ impl Tab {
         let kind = Workspace::file_kind(&path);
         let prose = kind.doc_format.is_some();
         let language = kind.language.clone();
+        let disk_hash = DiskHash::new(save::hash(text).into());
         let text = text.to_owned();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -44,6 +49,8 @@ impl Tab {
             editor,
             dirty: false,
             version: 0,
+            disk_hash,
+            changed_on_disk: false,
             _subscription: subscription,
         }
     }
@@ -83,6 +90,9 @@ pub fn render_tab_bar(app: &TasApp, cx: &mut Context<TasApp>) -> impl IntoElemen
                 })
                 .when(!active, |this| this.text_color(theme.tab_foreground))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                .when(tab.changed_on_disk, |this| {
+                    this.child(div().text_color(theme.warning).child("⚠ changed on disk"))
+                })
                 .child(tab.title().to_owned())
                 .child(
                     div()

@@ -4,16 +4,18 @@
 //! `tasnote [folder]` opens `folder`, else the last folder from `state.json`, else a welcome screen.
 
 mod app;
+mod bookmarks;
 mod editor;
 mod mermaid;
 mod palette;
 mod preview;
+mod save;
 mod sidebar;
 mod sync_ui;
 
 use gpui::{
-    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TaskExt as _, WindowBounds,
-    WindowOptions, actions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, KeyBinding, Menu, MenuItem,
+    TaskExt as _, WindowBounds, WindowOptions, actions, px, size,
 };
 use gpui_component::{Root, TitleBar};
 
@@ -49,7 +51,6 @@ fn main() {
             gpui_component::init(cx);
             bind_keys(cx);
             set_menus(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
             cx.activate(true);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
@@ -58,10 +59,28 @@ fn main() {
             };
             cx.open_window(options, move |window, cx| {
                 let view = cx.new(|cx| app::TasApp::new(folder, window, cx));
+                handle_quit(&view, window.window_handle(), cx);
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// Quit asks about unsaved tabs first; without a window there is nothing to lose.
+fn handle_quit(view: &Entity<app::TasApp>, window: AnyWindowHandle, cx: &mut App) {
+    let view = view.downgrade();
+    cx.on_action(move |_: &Quit, cx| {
+        let view = view.clone();
+        // The action arrives while the window is in use, so look at it afterwards.
+        cx.defer(move |cx| {
+            let asked = window.update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| app.leave(save::Leave::Quit, window, cx))
+            });
+            if !matches!(asked, Ok(Ok(()))) {
+                cx.quit();
+            }
+        });
+    });
 }
 
 fn bind_keys(cx: &mut App) {

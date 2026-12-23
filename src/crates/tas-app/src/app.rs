@@ -5,8 +5,9 @@
 
 use crate::editor::{self, Tab};
 use crate::palette::{Palette, PaletteEvent, PaletteMode};
+use crate::save::{self, Leave};
 use crate::sidebar::{self, SidebarData, SidebarMode};
-use crate::{preview, sync_ui, *};
+use crate::{bookmarks, preview, sync_ui, *};
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     ParentElement, PathPromptOptions, PromptLevel, Render, SharedString, Styled, Subscription,
@@ -20,7 +21,7 @@ use gpui_component::{
     h_flex, h_resizable, resizable_panel, v_flex,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -49,6 +50,12 @@ pub enum ThemePref {
 pub struct AppState {
     #[serde(default)]
     pub last_folder: Option<PathBuf>,
+    /// Security-scoped bookmark of `last_folder`, base64.
+    #[serde(default)]
+    pub last_folder_bookmark: Option<String>,
+    /// Security-scoped bookmarks of the picked sync folders, by path.
+    #[serde(default)]
+    pub sync_bookmarks: BTreeMap<String, String>,
     #[serde(default)]
     pub theme: ThemePref,
 }
@@ -90,6 +97,8 @@ pub struct TasApp {
     root: Option<PathBuf>,
     mode: Mode,
     opening: bool,
+    /// The "unsaved changes" prompt is open.
+    pub leaving: bool,
     state: AppState,
     pub expanded: HashSet<String>,
     pub tree: Vec<TreeEntry>,
@@ -131,6 +140,7 @@ impl TasApp {
             root: None,
             mode: Mode::Notebook,
             opening: false,
+            leaving: false,
             state,
             expanded: HashSet::new(),
             tree: Vec::new(),
@@ -149,12 +159,29 @@ impl TasApp {
             _subscriptions: subscriptions,
         };
         this.apply_theme(window, cx);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.should_close(window, cx))
+                .unwrap_or(true)
+        });
         // Open the workspace after the first frame, so the window shows at once.
-        if let Some(root) = folder.or_else(|| this.state.last_folder.clone()) {
-            cx.on_next_frame(window, move |this, window, cx| {
-                this.open_root(root, window, cx)
+        cx.on_next_frame(window, move |this, window, cx| {
+            // The sandbox needs the access to the folders before anything reads them.
+            for bookmark in this.state.sync_bookmarks.values() {
+                bookmarks::resolve(bookmark);
+            }
+            let root = folder.or_else(|| {
+                let resolved = this
+                    .state
+                    .last_folder_bookmark
+                    .as_deref()
+                    .and_then(bookmarks::resolve);
+                reopen_path(this.state.last_folder.clone(), resolved)
             });
-        }
+            if let Some(root) = root {
+                this.open_root(root, window, cx);
+            }
+        });
         this
     }
 
@@ -194,7 +221,7 @@ impl TasApp {
 
     // Workspace lifecycle.
 
-    fn open_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.opening = true;
         self.ws = None;
         self.tabs.clear();
@@ -244,6 +271,11 @@ impl TasApp {
         self.ws = Some(ws.clone());
         window.set_window_title(&format!("{} — TasNote", folder_name(&root)));
         self.root = Some(root.clone());
+        let bookmark = bookmarks::create(&root);
+        // Keeps the old bookmark of the same folder if a new one cannot be made.
+        if bookmark.is_some() || self.state.last_folder.as_ref() != Some(&root) {
+            self.state.last_folder_bookmark = bookmark;
+        }
         self.state.last_folder = Some(root);
         self.state.save_in_background(cx);
         self.palette.update(cx, |p, _| p.set_workspace(ws));
@@ -287,7 +319,7 @@ impl TasApp {
                 self.refresh_tree(window, cx);
                 self.refresh_sidebar(window, cx);
             }
-            Event::FileChangedOnDisk(path) => self.reload_if_clean(&path, window, cx),
+            Event::FileChangedOnDisk(path) => self.disk_changed(&path, window, cx),
             Event::SyncFinished(result) => sync_ui::sync_finished(result, window, cx),
         }
     }
@@ -477,7 +509,12 @@ impl TasApp {
     }
 
     /// Parses the active document in the background after `delay`; a newer call cancels it.
-    fn schedule_preview(&mut self, delay: Duration, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn schedule_preview(
+        &mut self,
+        delay: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(format) = self.active_tab().and_then(|t| t.kind.doc_format) else {
             self.preview_task = Task::ready(());
             return;
@@ -507,8 +544,9 @@ impl TasApp {
         });
     }
 
-    fn reload_if_clean(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs.iter().any(|t| t.path == path && !t.dirty) {
+    /// Reloads a clean tab; marks a dirty one, so that the user knows before saving.
+    fn disk_changed(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.iter().any(|t| t.path == path) {
             return;
         }
         let rel = path.to_owned();
@@ -518,39 +556,29 @@ impl TasApp {
             cx,
             move |ws| ws.read(&rel),
             move |this, text, window, cx| {
-                let Ok(text) = text else { return };
-                let Some(ix) = this.tabs.iter().position(|t| t.path == path && !t.dirty) else {
+                let Some(ix) = this.tabs.iter().position(|t| t.path == path) else {
                     return;
                 };
-                let editor = this.tabs[ix].editor.clone();
+                let tab = &mut this.tabs[ix];
+                let on_disk = text.as_deref().ok().map(save::hash);
+                let mut known = tab.disk_hash.lock().unwrap_or_else(PoisonError::into_inner);
+                if tab.dirty {
+                    tab.changed_on_disk = on_disk != Some(*known);
+                    cx.notify();
+                    return;
+                }
+                let (Ok(text), Some(on_disk)) = (text, on_disk) else {
+                    return;
+                };
+                *known = on_disk;
+                drop(known);
+                let editor = tab.editor.clone();
                 if editor.read(cx).value().as_ref() != text {
                     editor.update(cx, |e, cx| e.set_value(text, window, cx));
                     if this.active == Some(ix) {
                         this.schedule_preview(Duration::ZERO, window, cx);
                     }
                 }
-            },
-        )
-        .detach();
-    }
-
-    fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else { return };
-        let (path, version) = (tab.path.clone(), tab.version);
-        let text = tab.editor.read(cx).value().to_string();
-        let rel = path.clone();
-        self.bg(
-            window,
-            cx,
-            move |ws| ws.save(&rel, &text),
-            move |this, saved, window, cx| match saved {
-                Ok(()) => {
-                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
-                        tab.dirty = tab.version != version;
-                    }
-                    cx.notify();
-                }
-                Err(err) => this.notify_error(format!("Cannot save {path}: {err:#}"), window, cx),
             },
         )
         .detach();
@@ -583,7 +611,7 @@ impl TasApp {
         .detach();
     }
 
-    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
@@ -703,6 +731,15 @@ impl TasApp {
         cx.notify();
     }
 
+    /// Stores the bookmark of a sync folder that the user picked.
+    pub fn remember_sync_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        if let Some(bookmark) = bookmarks::create(folder) {
+            let key = folder.to_string_lossy().into_owned();
+            self.state.sync_bookmarks.insert(key, bookmark);
+            self.state.save_in_background(cx);
+        }
+    }
+
     // Theme.
 
     fn apply_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -732,8 +769,10 @@ impl TasApp {
             if let Ok(Ok(Some(mut paths))) = paths.await
                 && let Some(root) = paths.pop()
             {
-                this.update_in(cx, |this, window, cx| this.open_root(root, window, cx))
-                    .ok();
+                this.update_in(cx, |this, window, cx| {
+                    this.leave(Leave::Open(root), window, cx)
+                })
+                .ok();
             }
         })
         .detach();
@@ -989,6 +1028,19 @@ impl Render for TasApp {
     }
 }
 
+/// The folder to reopen: the stored path, unless the bookmark says that the folder moved. The
+/// stored spelling is kept, because the Keychain item is named after it.
+fn reopen_path(stored: Option<PathBuf>, resolved: Option<PathBuf>) -> Option<PathBuf> {
+    match (stored, resolved) {
+        (Some(stored), Some(resolved))
+            if stored.canonicalize().ok() != resolved.canonicalize().ok() =>
+        {
+            Some(resolved)
+        }
+        (stored, resolved) => stored.or(resolved),
+    }
+}
+
 fn folder_name(root: &Path) -> SharedString {
     root.file_name()
         .map_or_else(
@@ -1015,10 +1067,30 @@ mod tests {
         let path = dir.path().join("sub/state.json");
         let state = AppState {
             last_folder: Some(PathBuf::from("/tmp/vault")),
+            last_folder_bookmark: Some("Ym9vaw==".into()),
+            sync_bookmarks: BTreeMap::from([("/Volumes/B".into(), "c3luYw==".into())]),
             theme: ThemePref::Dark,
         };
         state.save_to(&path).unwrap();
         assert_eq!(AppState::load_from(&path), state);
+    }
+
+    #[test]
+    fn reopen_keeps_the_stored_path_unless_the_folder_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().to_path_buf();
+        let spelled = here.join(".");
+        let gone = here.join("gone");
+        assert_eq!(
+            reopen_path(Some(spelled.clone()), Some(here.clone())),
+            Some(spelled)
+        );
+        assert_eq!(
+            reopen_path(Some(gone.clone()), Some(here.clone())),
+            Some(here)
+        );
+        assert_eq!(reopen_path(Some(gone.clone()), None), Some(gone));
+        assert_eq!(reopen_path(None, None), None);
     }
 
     #[test]

@@ -5,7 +5,10 @@
 //! account = the folder path.
 
 use crate::app::TasApp;
-use gpui::{AppContext as _, Context, Entity, ParentElement as _, Styled as _, Window, div};
+use gpui::{
+    AppContext as _, Context, Entity, ParentElement as _, PathPromptOptions, Styled as _,
+    WeakEntity, Window, div,
+};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_component::input::{Input, InputState};
@@ -255,7 +258,7 @@ fn show_dialog(
             false,
         ),
         prefix: field(prefix, "vaults/notes", false),
-        folder: field(folder, "/Volumes/Backup/TasNote", false),
+        folder: field(folder, "", false),
         access_key: field(secrets.access_key_id, "access key id", false),
         secret: field(secrets.secret_access_key, "secret access key", true),
         passphrase: field(secrets.passphrase, "vault passphrase", true),
@@ -292,21 +295,45 @@ fn show_dialog(
             }
         };
         let f = &fields;
-        let destination = if s3.get() {
-            v_flex()
-                .gap_2()
-                .child(row("Bucket", &f.bucket))
-                .child(row("Region", &f.region))
-                .child(row(
-                    "Endpoint (S3-compatible, e.g. Cloudflare R2)",
-                    &f.endpoint,
-                ))
-                .child(row("Prefix", &f.prefix))
-                .child(row("Access key id (stored in the Keychain)", &f.access_key))
-                .child(row("Secret access key (stored in the Keychain)", &f.secret))
-        } else {
-            v_flex().gap_2().child(row("Folder", &f.folder))
-        };
+        let destination =
+            if s3.get() {
+                v_flex()
+                    .gap_2()
+                    .child(row("Bucket", &f.bucket))
+                    .child(row("Region", &f.region))
+                    .child(row(
+                        "Endpoint (S3-compatible, e.g. Cloudflare R2)",
+                        &f.endpoint,
+                    ))
+                    .child(row("Prefix", &f.prefix))
+                    .child(row("Access key id (stored in the Keychain)", &f.access_key))
+                    .child(row("Secret access key (stored in the Keychain)", &f.secret))
+            } else {
+                let folder = f.folder.read(cx).value();
+                let (input, app) = (f.folder.clone(), app.clone());
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("Folder"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("choose-folder")
+                                    .small()
+                                    .label("Choose…")
+                                    .on_click(move |_, window, cx| {
+                                        choose_folder(input.clone(), app.clone(), window, cx)
+                                    }),
+                            )
+                            .child(div().min_w_0().truncate().text_sm().child(
+                                if folder.is_empty() {
+                                    "No folder chosen".into()
+                                } else {
+                                    folder
+                                },
+                            )),
+                    )
+            };
         let (fields, s3, root, app) = (fields.clone(), s3.clone(), root.clone(), app.clone());
         let base = config.clone();
         dialog
@@ -354,6 +381,37 @@ fn show_dialog(
                 true
             })
     });
+}
+
+/// The folder panel of the dialog. Picking also stores the bookmark the sandbox needs.
+fn choose_folder(
+    input: Entity<InputState>,
+    app: WeakEntity<TasApp>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choose".into()),
+    });
+    window
+        .spawn(cx, async move |cx| {
+            if let Ok(Ok(Some(mut paths))) = paths.await
+                && let Some(path) = paths.pop()
+            {
+                cx.update(|window, cx| {
+                    let text = path.to_string_lossy().into_owned();
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                    app.update(cx, |app, cx| app.remember_sync_folder(&path, cx))
+                        .ok();
+                    window.refresh();
+                })
+                .ok();
+            }
+        })
+        .detach();
 }
 
 fn save_settings(
