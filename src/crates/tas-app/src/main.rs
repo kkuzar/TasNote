@@ -12,6 +12,7 @@ mod preview;
 mod save;
 mod sidebar;
 mod sync_ui;
+mod updater;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, KeyBinding, Menu, MenuItem,
@@ -39,6 +40,7 @@ actions!(
         SyncNow,
         SyncSettings,
         OpenExternal,
+        CheckForUpdates,
         Quit,
     ]
 );
@@ -50,7 +52,9 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             bind_keys(cx);
-            set_menus(cx);
+            let updates = updater::start();
+            cx.on_action(|_: &CheckForUpdates, _| updater::check());
+            set_menus(updates, cx);
             cx.activate(true);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
@@ -103,9 +107,14 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
-fn set_menus(cx: &mut App) {
+fn set_menus(updates: bool, cx: &mut App) {
+    let check = updates.then(|| MenuItem::action("Check for Updates…", CheckForUpdates));
     cx.set_menus([
-        Menu::new("TasNote").items([MenuItem::action("Quit TasNote", Quit)]),
+        Menu::new("TasNote").items(
+            check
+                .into_iter()
+                .chain([MenuItem::action("Quit TasNote", Quit)]),
+        ),
         Menu::new("File").items([
             MenuItem::action("Open Folder…", OpenFolder),
             MenuItem::action("New Note", NewNote),

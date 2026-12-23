@@ -61,6 +61,11 @@ notarize_file() {
 
 xattr -cr "$app"
 sign_nested "$app" "" "${sign[@]}" --options runtime
+sparkle="$app/Contents/Frameworks/Sparkle.framework"
+if [[ -d "$sparkle" ]]; then
+	codesign "${sign[@]}" --options runtime "$sparkle/Versions/B/Updater.app"
+	codesign "${sign[@]}" --options runtime "$sparkle"
+fi
 codesign "${sign[@]}" --options runtime --entitlements "$MACOS_DIR/tasnote.entitlements" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
