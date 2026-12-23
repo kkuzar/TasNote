@@ -29,6 +29,7 @@ fn opened(dir: &TempDir) -> (Workspace, Receiver<Event>) {
     let mut ws = Workspace::open(dir.path()).unwrap();
     let rx = ws.events().unwrap();
     assert!(ws.events().is_none());
+    // The build reports once more after it is ready.
     wait(&rx, |e| matches!(e, Event::IndexUpdated { .. }));
     (ws, rx)
 }
@@ -254,6 +255,11 @@ fn config_roundtrip() {
         }),
         sync_interval_minutes: 5,
         external_editor: Some("zed".into()),
+        index: IndexConfig {
+            max_file_bytes: 1024,
+            exclude: vec!["vendor/".into()],
+            ..IndexConfig::default()
+        },
     };
     ws.set_config(config.clone()).unwrap();
     assert_eq!(ws.config(), config);
@@ -362,5 +368,251 @@ fn external_commands() {
         "x://no-path",
     ] {
         assert!(external_command(Some(bad), abs, 0).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn lazy_listing_honors_ignore_files_and_excludes() {
+    let dir = folder(&[
+        "b.md",
+        "A.md",
+        "sub/keep.rs",
+        "sub/drop.log",
+        "sub/local.tmp",
+        "sub/deep/x.rs",
+        "build/out.rs",
+        "hidden_by_ignore/y.md",
+        "vendor/v.rs",
+        ".github/ci.yml",
+        ".git/HEAD",
+        "target/out",
+    ]);
+    std::fs::write(dir.path().join(".gitignore"), "build/\n*.log\n").unwrap();
+    std::fs::write(dir.path().join(".ignore"), "hidden_by_ignore/\n").unwrap();
+    std::fs::write(dir.path().join("sub/.gitignore"), "*.tmp\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".tasnote")).unwrap();
+    std::fs::write(
+        dir.path().join(".tasnote/config.toml"),
+        "[index]\nexclude = [\"vendor/\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("empty")).unwrap();
+    let (ws, _rx) = opened(&dir);
+    let names = |d: &str| -> Vec<(String, bool, bool)> {
+        ws.list_dir(d)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, e.is_dir, e.has_children))
+            .collect()
+    };
+    let row = |p: &str, d, c| (p.to_owned(), d, c);
+    assert_eq!(
+        names(""),
+        [
+            row(".github", true, true),
+            row("empty", true, false),
+            row("sub", true, true),
+            row(".gitignore", false, false),
+            row(".ignore", false, false),
+            row("A.md", false, false),
+            row("b.md", false, false),
+        ]
+    );
+    assert_eq!(
+        names("sub"),
+        [
+            row("sub/deep", true, true),
+            row("sub/.gitignore", false, false),
+            row("sub/keep.rs", false, false),
+        ]
+    );
+    assert!(ws.list_dir("..").is_err());
+    assert!(ws.list_dir("A.md").is_err());
+    // The index leaves out the same files.
+    assert!(ws.quick_open("out", 10).is_empty());
+    assert!(ws.quick_open("v.rs", 10).is_empty());
+
+    // Outside changes to ignored files are not indexed either.
+    std::fs::write(dir.path().join("sub/new.tmp.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(dir.path().join("vendor/w.rs"), "fn vendored() {}\n").unwrap();
+    std::fs::write(dir.path().join("sub/later.rs"), "fn later() {}\n").unwrap();
+    until(|| !ws.find_symbols("later", 5).is_empty() && !ws.index_state().is_partial());
+    assert!(ws.find_symbols("vendored", 5).is_empty());
+}
+
+fn until(mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < end, "timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn paused(dir: &TempDir) -> Workspace {
+    let inner = service::Service::open_paused(dir.path(), true).unwrap();
+    Workspace { inner }
+}
+
+#[test]
+fn index_states_pause_resume_and_partial() {
+    let dir = folder(&["a.rs", "b.md"]);
+    let ws = paused(&dir);
+    assert_eq!(ws.index_state(), IndexState::Paused);
+    assert!(ws.index_state().is_partial());
+    assert!(ws.quick_open("", 10).is_empty());
+
+    // Holding the writer keeps the resumed build at its first batch.
+    let writing = lock(&ws.inner.shared.writer);
+    ws.resume_indexing();
+    assert!(matches!(ws.index_state(), IndexState::Building { .. }));
+    assert!(ws.index_state().is_partial());
+    drop(writing);
+
+    until(|| !ws.index_state().is_partial());
+    assert_eq!(ws.index_state(), IndexState::Ready { files: 2, lines: 2 });
+}
+
+#[test]
+fn cancel_stops_the_build_and_reindex_starts_it_again() {
+    let dir = folder(&["a.rs"]);
+    let ws = paused(&dir);
+    ws.cancel_indexing();
+    assert_eq!(ws.index_state(), IndexState::Off);
+    ws.resume_indexing();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(ws.index_state(), IndexState::Off);
+    assert!(ws.quick_open("", 10).is_empty());
+    ws.reindex();
+    until(|| !ws.index_state().is_partial());
+    assert_eq!(ws.quick_open("", 10), ["a.rs"]);
+}
+
+#[test]
+fn disabled_index_and_changed_limits() {
+    let dir = folder(&["a.rs"]);
+    std::fs::write(dir.path().join("big.rs"), "fn big() {}\n".repeat(100)).unwrap();
+    std::fs::write(dir.path().join("bin.rs"), "fn bin() {}\0").unwrap();
+    let (ws, rx) = opened(&dir);
+    assert_eq!(ws.quick_open("", 10), ["a.rs", "big.rs"]);
+    let mut config = ws.config();
+    config.index.max_file_bytes = 100;
+    ws.set_config(config.clone()).unwrap();
+    until(|| !ws.index_state().is_partial());
+    assert_eq!(ws.quick_open("", 10), ["a.rs"]);
+    // Still in the tree.
+    let listed: Vec<String> = ws
+        .list_dir("")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(listed, ["a.rs", "big.rs", "bin.rs"]);
+
+    config.index.enabled = false;
+    ws.set_config(config).unwrap();
+    assert_eq!(ws.index_state(), IndexState::Off);
+    ws.save("c.rs", "fn c() {}\n").unwrap();
+    assert!(ws.find_symbols("c", 5).is_empty());
+    drop(rx);
+}
+
+#[test]
+fn watcher_updates_one_file_from_stale_to_ready() {
+    let dir = folder(&["a.rs", "other.rs"]);
+    let (ws, rx) = opened(&dir);
+    std::fs::write(dir.path().join("a.rs"), "fn renamed() {}\nfn two() {}\n").unwrap();
+    // Seen by the watcher and not yet indexed.
+    until(|| matches!(ws.index_state(), IndexState::Stale { pending: 1.. }));
+    let event = wait(&rx, |e| matches!(e, Event::IndexUpdated { .. }));
+    assert_eq!(
+        event,
+        Event::IndexUpdated {
+            indexed: 1,
+            removed: 0
+        }
+    );
+    until(|| ws.index_state() == IndexState::Ready { files: 2, lines: 3 });
+    assert_eq!(ws.find_symbols("renamed", 5).len(), 1);
+}
+
+/// `cargo test --release -p tas-workspace -- --ignored --nocapture scale`
+#[test]
+#[ignore = "writes 200k files"]
+fn scale() {
+    const DIRS: usize = 200;
+    const PER_DIR: usize = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    for d in 0..DIRS {
+        let folder = dir.path().join(format!("pkg{d:03}"));
+        std::fs::create_dir(&folder).unwrap();
+        for f in 0..PER_DIR {
+            let next = (f + 1) % PER_DIR;
+            let mut code = format!("use crate::item_{d}_{next}_0;\n\n");
+            for n in 0..6 {
+                code.push_str(&format!(
+                    "pub fn item_{d}_{f}_{n}(x: u32) -> u32 {{\n    let y = item_{d}_{next}_{n}(x);\n    y + {n}\n}}\n\n"
+                ));
+            }
+            std::fs::write(folder.join(format!("file_{d}_{f}.rs")), code).unwrap();
+        }
+    }
+    println!("generated {} files", DIRS * PER_DIR);
+
+    let start = Instant::now();
+    let ws = Workspace::open(dir.path()).unwrap();
+    println!("open: {:?}", start.elapsed());
+    let listing = Instant::now();
+    assert_eq!(ws.list_dir("").unwrap().len(), DIRS);
+    let listing = listing.elapsed();
+    println!("first root listing: {listing:?}");
+    let one = Instant::now();
+    assert_eq!(ws.list_dir("pkg000").unwrap().len(), PER_DIR);
+    println!("listing of {PER_DIR} files: {:?}", one.elapsed());
+
+    let mut slowest = Duration::ZERO;
+    let mut shown = Instant::now();
+    loop {
+        let query = Instant::now();
+        ws.find_symbols("item_0_0_0", 10);
+        slowest = slowest.max(query.elapsed());
+        match ws.index_state() {
+            IndexState::Ready { files, lines } => {
+                let took = start.elapsed();
+                println!(
+                    "ready: {files} files, {lines} lines in {took:?} = {:.0} files/s",
+                    files as f64 / took.as_secs_f64()
+                );
+                assert_eq!(files, DIRS * PER_DIR);
+                break;
+            }
+            IndexState::Error(e) => panic!("{e}"),
+            state if shown.elapsed() > Duration::from_secs(15) => {
+                println!("{:?}: {state:?}", start.elapsed());
+                shown = Instant::now();
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("slowest symbol query during the build: {slowest:?}");
+    for query in ["file_123_456", "456.rs", "fi", "f12345r", "zzzzqqq"] {
+        let t = Instant::now();
+        let found = ws.quick_open(query, 50);
+        println!("quick_open {query:?}: {} in {:?}", found.len(), t.elapsed());
+    }
+    let db = std::fs::metadata(dir.path().join(".tasnote/index.db")).unwrap();
+    println!("index.db: {} MB", db.len() / 1_000_000);
+
+    drop(ws);
+    let reopen = Instant::now();
+    let ws = Workspace::open(dir.path()).unwrap();
+    until_long(|| !ws.index_state().is_partial());
+    println!("rescan without changes: {:?}", reopen.elapsed());
+    assert!(listing < Duration::from_millis(50), "{listing:?}");
+}
+
+fn until_long(mut done: impl FnMut() -> bool) {
+    while !done() {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }

@@ -5,6 +5,11 @@ use rusqlite::{Params, Row, params};
 use std::collections::{BTreeSet, HashMap};
 
 const PREVIEW: usize = 160;
+/// The most definitions and usages one query returns.
+pub(crate) const DEFINITIONS: i64 = 1000;
+const USAGES: i64 = 5000;
+/// Up to this many files a file search ranks every path.
+const RANK_ALL: usize = 20_000;
 
 fn rows<T>(
     i: &Index,
@@ -71,6 +76,81 @@ fn place(r: &Row) -> rusqlite::Result<(String, std::ops::Range<usize>, u32)> {
 
 pub(crate) fn files(i: &Index) -> anyhow::Result<Vec<String>> {
     rows(i, "SELECT path FROM files ORDER BY path", [], |r| r.get(0))
+}
+
+pub(crate) fn totals(i: &Index) -> anyhow::Result<(usize, usize)> {
+    Ok(i.db.query_row("SELECT files, lines FROM totals", [], |r| {
+        Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize))
+    })?)
+}
+
+pub(crate) fn paths_under(i: &Index, path: &str) -> anyhow::Result<Vec<String>> {
+    // '0' is the character after '/', so the range is the folder's content, from the path index.
+    rows(
+        i,
+        "SELECT path FROM files WHERE path = ?1 OR (path > ?1 || '/' AND path < ?1 || '0')",
+        [path],
+        |r| r.get(0),
+    )
+}
+
+pub(crate) fn path_candidates(i: &Index, query: &str, cap: usize) -> anyhow::Result<Vec<String>> {
+    if totals(i)?.0 <= RANK_ALL {
+        return files(i);
+    }
+    let query = query.trim().to_lowercase();
+    let cap = cap as i64;
+    let path = |r: &Row| r.get::<_, String>(0);
+    if query.is_empty() {
+        return rows(
+            i,
+            "SELECT path FROM files ORDER BY path LIMIT ?",
+            [cap],
+            path,
+        );
+    }
+    let mut found: BTreeSet<String> = rows(
+        i,
+        "SELECT path FROM files WHERE name >= ?1 AND name < ?1 || char(1114111)
+         ORDER BY name LIMIT ?2",
+        params![query, cap],
+        path,
+    )?
+    .into_iter()
+    .collect();
+    // A trigram index cannot answer shorter queries.
+    if query.chars().count() >= 3 {
+        found.extend(rows(
+            i,
+            "SELECT f.path FROM paths_fts JOIN files f ON f.id = paths_fts.rowid
+             WHERE paths_fts MATCH ? LIMIT ?",
+            params![format!("\"{}\"", query.replace('"', "\"\"")), cap],
+            path,
+        )?);
+    }
+    // Letters with gaps (`srma`) need a full pass, only when nothing else matched.
+    if found.is_empty() {
+        found.extend(rows(
+            i,
+            "SELECT path FROM files WHERE path LIKE ? ESCAPE '\\' LIMIT ?",
+            params![subsequence(&query), cap],
+            path,
+        )?);
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// A LIKE pattern for the letters of `query` in this order.
+fn subsequence(query: &str) -> String {
+    query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| match c {
+            '%' | '_' | '\\' => vec!['%', '\\', c],
+            _ => vec!['%', c],
+        })
+        .chain(['%'])
+        .collect()
 }
 
 /// Link target resolution over all indexed files.
@@ -184,9 +264,14 @@ fn links(i: &Index) -> anyhow::Result<Vec<LinkRow>> {
 }
 
 pub(crate) fn backlinks(i: &Index, path: &str) -> anyhow::Result<Vec<Location>> {
+    let links = links(i)?;
+    // A code folder has no links: do not load a million paths to find that out.
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
     let paths = Paths::load(i)?;
     let mut disk = Disk::new(i);
-    Ok(links(i)?
+    Ok(links
         .into_iter()
         .filter(|l| l.place.0 != path && paths.link(&l.place.0, &l.target, l.wiki) == Some(path))
         .map(|l| disk.location(l.place, 1.0))
@@ -290,17 +375,10 @@ pub(crate) fn find_symbols(i: &Index, query: &str, limit: usize) -> anyhow::Resu
         params![fts, query, limit as i64],
         symbol,
     )?;
-    if found.len() < limit {
+    // The fallback reads every symbol: in a large index only when nothing else matched.
+    if found.len() < limit && (found.is_empty() || totals(i)?.0 <= RANK_ALL) {
         // Subsequence fallback: `opidx` finds `open_index`.
-        let pattern: String = query
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .flat_map(|c| match c {
-                '%' | '_' | '\\' => vec!['%', '\\', c],
-                _ => vec!['%', c],
-            })
-            .chain(['%'])
-            .collect();
+        let pattern = subsequence(query);
         found.extend(rows(
             i,
             &format!(
@@ -319,7 +397,7 @@ pub(crate) fn definitions(
     name: &str,
     from: Option<&str>,
 ) -> anyhow::Result<Vec<SymbolHit>> {
-    let all = candidates(&i.db, name)?;
+    let all = candidates(&i.db, name, from)?;
     let file = match from {
         Some(path) => file_id(&i.db, path)?,
         None => None,
@@ -342,8 +420,10 @@ pub(crate) fn definitions(
         .collect();
     let mut found = rows(
         i,
-        &format!("{SYMBOL} WHERE s.name = ? ORDER BY f.path, s.name_start"),
-        [name],
+        &format!(
+            "{SYMBOL} WHERE s.name = ?1 ORDER BY f.path IS ?2 DESC, f.path, s.name_start LIMIT ?3"
+        ),
+        params![name, from, DEFINITIONS],
         symbol,
     )?;
     for hit in &mut found {
@@ -364,8 +444,9 @@ pub(crate) fn usages(i: &Index, name: &str) -> anyhow::Result<Vec<Location>> {
     let refs = rows(
         i,
         "SELECT f.path, r.start, r.end, r.line, r.confidence FROM refs r
-         JOIN files f ON f.id = r.file WHERE r.name = ? ORDER BY r.confidence DESC, f.path, r.start",
-        [name],
+         JOIN files f ON f.id = r.file WHERE r.name = ? ORDER BY r.confidence DESC, f.path, r.start
+         LIMIT ?",
+        params![name, USAGES],
         |r| Ok((place(r)?, r.get::<_, f32>(4)?)),
     )?;
     let mut disk = Disk::new(i);
