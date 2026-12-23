@@ -65,3 +65,6 @@ fastlane/test_output
 /src/target
 **/*.rs.bk
 /dist
+
+# TasNote index and state of the sample vault
+/example/.tasnote/

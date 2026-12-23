@@ -18,3 +18,26 @@ tas-doc.workspace = true
 tas-index.workspace = true
 tas-sync.workspace = true
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+futures = "0.3"
+gpui = "0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+gpui-kit-assets = "1.1.0"
+gpui-component = { version = "1.1.0", features = [
+    "tree-sitter-rust", "tree-sitter-python", "tree-sitter-javascript", "tree-sitter-typescript",
+    "tree-sitter-tsx", "tree-sitter-go", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-markdown",
+    "tree-sitter-markdown-inline", "tree-sitter-toml", "tree-sitter-yaml", "tree-sitter-bash",
+    "tree-sitter-html", "tree-sitter-css", "tree-sitter-swift", "tree-sitter-java", "tree-sitter-sql",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"
+security-framework = "3"
+
+[dev-dependencies]
+tempfile.workspace = true
