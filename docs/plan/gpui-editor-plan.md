@@ -207,7 +207,7 @@ Later (Phase 6): a visual editor for flowcharts that writes Mermaid source back.
 
 ## 5. Code intelligence
 
-Three levels. Each level works without the next one.
+Three levels. Each level works without the next one. The full design, with the JetBrains comparison, is in `code-intelligence-plan.md`.
 
 ```mermaid
 flowchart TB
