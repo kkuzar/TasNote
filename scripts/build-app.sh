@@ -37,4 +37,8 @@ fi
 if [[ -d "$MACOS_DIR/Resources" ]]; then
 	cp -R "$MACOS_DIR/Resources/." "$app/Contents/Resources/"
 fi
+# Sparkle updates the Developer ID build. Without the sandbox it needs no XPC services.
+mkdir -p "$app/Contents/Frameworks"
+ditto "$(sparkle_dir)/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+rm -rf "$app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices" "$app/Contents/Frameworks/Sparkle.framework/XPCServices"
 echo "Built $app ($profile, $version)"
