@@ -9,6 +9,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 tas-doc = { path = "crates/tas-doc" }
+tas-buffer = { path = "crates/tas-buffer" }
 tas-syntax = { path = "crates/tas-syntax" }
 tas-index = { path = "crates/tas-index" }
 tas-sync = { path = "crates/tas-sync" }
@@ -21,6 +22,10 @@ toml = "0.9"
 blake3 = "1"
 ignore = "0.4"
 tempfile = "3"
+libc = "0.2"
+memchr = "2"
+memmap2 = "0.9"
+regex = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

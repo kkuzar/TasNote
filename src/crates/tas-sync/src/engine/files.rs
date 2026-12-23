@@ -1,5 +1,6 @@
 //! The local side: walking the vault, safe writes, trash and conflict names.
 use super::{Entry, Files};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
@@ -34,14 +35,20 @@ fn stamp(_meta: &fs::Metadata) -> Option<Stamp> {
 /// Which paths do not sync.
 #[derive(Clone)]
 pub(super) struct Skip {
-    exclude: Vec<String>,
+    exclude: Gitignore,
 }
 
 impl Skip {
     pub(super) fn new(exclude: &[String]) -> Self {
-        let exclude = exclude.iter().map(|e| e.trim_matches('/').to_string());
+        let mut builder = GitignoreBuilder::new("");
+        for pattern in exclude {
+            // A pattern that does not parse must not stop the sync of everything else.
+            if let Err(e) = builder.add_line(None, pattern) {
+                eprintln!("tasnote: bad sync exclude pattern {pattern:?}: {e}");
+            }
+        }
         Skip {
-            exclude: exclude.filter(|e| !e.is_empty()).collect(),
+            exclude: builder.build().unwrap_or_else(|_| Gitignore::empty()),
         }
     }
 
@@ -52,10 +59,12 @@ impl Skip {
         name == ".DS_Store"
             || private(name)
             || parts.any(|p| private(p) || build_dir(p))
-            || self.exclude.iter().any(|e| {
-                path.strip_prefix(e.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+            // A matched folder takes what is in it.
+            || !path.is_empty()
+                && self
+                    .exclude
+                    .matched_path_or_any_parents(path, false)
+                    .is_ignore()
     }
 }
 
@@ -263,5 +272,22 @@ pub(super) fn conflict_path(
             return Ok((copy, false));
         }
         n += 1;
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::Skip;
+
+    #[test]
+    fn exclude_patterns_are_globs() {
+        let skip = Skip::new(&["*.tmp".into(), "drafts/".into(), "a/b".into()]);
+        for path in ["x.tmp", "deep/x.tmp", "drafts/n.md", "a/b", "a/b/c.md"] {
+            assert!(skip.path(path), "{path}");
+        }
+        for path in ["x.tmpl", "drafts", "z/a/b", "a/bc.md", "note.md"] {
+            assert!(!skip.path(path), "{path}");
+        }
+        assert!(!Skip::new(&[]).path("note.md"));
     }
 }

@@ -61,9 +61,31 @@ pub struct Edge {
     pub to: String,
 }
 
+/// Limits of the code index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexOptions {
+    /// Larger files are not parsed or searched.
+    pub max_file_bytes: u64,
+    /// Gitignore-style patterns, on top of the ignore files of the folder.
+    pub exclude: Vec<String>,
+    /// Files per write transaction of a scan.
+    pub batch_files: usize,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 2 * 1024 * 1024,
+            exclude: Vec::new(),
+            batch_files: 500,
+        }
+    }
+}
+
 pub struct Index {
     root: PathBuf,
     db: rusqlite::Connection,
+    options: IndexOptions,
 }
 
 impl Index {
@@ -84,7 +106,40 @@ impl Index {
     /// Walks `root` (respecting .gitignore, skipping `.git`, `.tasnote`, `target`, `node_modules`),
     /// indexes new and changed files, removes deleted ones, then resolves references.
     pub fn scan(&mut self) -> anyhow::Result<ScanReport> {
-        store::scan(self)
+        let mut scanner = self.scanner()?;
+        while !self.step(&mut scanner)? {}
+        Ok(scanner.report)
+    }
+
+    pub fn set_options(&mut self, options: IndexOptions) {
+        self.options = options;
+    }
+
+    /// Starts a scan that runs batch by batch with [`Index::step`].
+    pub fn scanner(&self) -> anyhow::Result<Scanner> {
+        store::scanner(self)
+    }
+
+    /// Does one write transaction of the scan; true when the scan is complete. Between steps the
+    /// database answers queries with partial results, and other writes are allowed.
+    pub fn step(&mut self, scanner: &mut Scanner) -> anyhow::Result<bool> {
+        store::step(self, scanner)
+    }
+
+    /// Number of indexed files and of their lines.
+    pub fn totals(&self) -> anyhow::Result<(usize, usize)> {
+        query::totals(self)
+    }
+
+    /// Indexed paths equal to `rel_path` or inside the folder `rel_path`.
+    pub fn paths_under(&self, rel_path: &str) -> anyhow::Result<Vec<String>> {
+        query::paths_under(self, rel_path)
+    }
+
+    /// Paths worth ranking for a fuzzy file search: all of them in a small index, else at most
+    /// a few `cap` found through the name and trigram indexes.
+    pub fn path_candidates(&self, query: &str, cap: usize) -> anyhow::Result<Vec<String>> {
+        query::path_candidates(self, query, cap)
     }
 
     /// Indexes one file (path relative to root) with the given content. Returns false if unchanged.
@@ -93,7 +148,12 @@ impl Index {
     }
 
     pub fn remove_file(&mut self, rel_path: &str) -> anyhow::Result<()> {
-        store::remove_file(self, rel_path)
+        store::remove_files(self, &[rel_path.to_owned()])
+    }
+
+    /// Removes the files in one transaction. Paths that are not indexed are skipped.
+    pub fn remove_files(&mut self, rel_paths: &[String]) -> anyhow::Result<()> {
+        store::remove_files(self, rel_paths)
     }
 
     /// All indexed file paths, sorted.
@@ -155,6 +215,8 @@ impl Index {
         query::graph(self)
     }
 }
+
+pub use store::{Rules, Scanner, is_indexable, walker};
 
 mod query;
 mod store;

@@ -6353,10 +6353,22 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "tas-buffer",
  "tas-doc",
  "tas-index",
  "tas-sync",
  "tas-workspace",
+ "tempfile",
+]
+
+[[package]]
+name = "tas-buffer"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memchr",
+ "memmap2",
+ "regex",
  "tempfile",
 ]
 

@@ -1,8 +1,7 @@
 //! Implementation of Workspace.
 use crate::*;
 use anyhow::{Context, bail, ensure};
-use ignore::gitignore::Gitignore;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::path::Component;
 use std::process::Command;
@@ -11,6 +10,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tas_index::Index;
 
+mod indexing;
 mod watch;
 
 /// The app's own folder inside the root.
@@ -29,6 +29,9 @@ struct Shared {
     events: Sender<Event>,
     /// Content hash of each file as the app last saw it: separates own saves from outside changes.
     seen: Mutex<HashMap<String, u64>>,
+    /// The `[index]` table now in force.
+    index_config: Mutex<IndexConfig>,
+    control: indexing::Control,
     syncing: AtomicBool,
 }
 
@@ -37,12 +40,21 @@ pub(crate) struct Service {
     mode: Mode,
     device: String,
     config: Mutex<Config>,
-    receiver: Option<Receiver<Event>>,
+    receiver: Mutex<Option<Receiver<Event>>>,
     _watcher: Option<notify::RecommendedWatcher>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The guard if nobody holds the lock.
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 fn hash(content: &[u8]) -> u64 {
@@ -121,7 +133,8 @@ fn load_config(root: &Path) -> anyhow::Result<Config> {
 }
 
 /// IDE mode when the root has a build manifest or an Xcode project, or when it is a git
-/// repository with more code files than notes (first 2000 entries, 4 levels). Else notebook.
+/// repository with more code files than notes (first 5000 entries, 6 levels, so code under
+/// `src/crates/x/src` counts). Else notebook.
 fn detect_mode(root: &Path) -> Mode {
     const MANIFESTS: [&str; 6] = [
         "Cargo.toml",
@@ -149,10 +162,10 @@ fn detect_mode(root: &Path) -> Mode {
     }
     let (mut code, mut notes) = (0, 0);
     let walk = ignore::WalkBuilder::new(root)
-        .max_depth(Some(4))
+        .max_depth(Some(6))
         .filter_entry(|e| !HIDDEN.iter().any(|h| e.file_name() == *h))
         .build();
-    for entry in walk.flatten().take(2000) {
+    for entry in walk.flatten().take(5000) {
         if entry.file_type().is_some_and(|t| t.is_file()) {
             let kind = file_kind(&entry.path().to_string_lossy());
             if kind.doc_format.is_some() {
@@ -234,6 +247,20 @@ fn list(root: &Path, dir: &str, depth: usize, open: &HashSet<String>, out: &mut 
         if is_dir && open.contains(&path) {
             list(root, &path, depth + 1, open, out);
         }
+    }
+}
+
+/// Whether a folder holds anything. APFS counts every entry of a folder in its link count, so
+/// this is one `stat`, not an open of each of hundreds of folders.
+fn has_entries(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).is_ok_and(|m| m.nlink() != 2)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_dir(dir).is_ok_and(|mut read| read.next().is_some())
     }
 }
 
@@ -329,55 +356,45 @@ fn external_command(
     })
 }
 
-fn rescan(shared: &Shared) {
-    let _writing = lock(&shared.writer);
-    let report = Index::open(&shared.root, &db_path(&shared.root)).and_then(|mut i| i.scan());
-    match report {
-        Ok(r) => {
-            let _ = shared.events.send(Event::IndexUpdated {
-                indexed: r.indexed,
-                removed: r.removed,
-            });
-        }
-        Err(e) => eprintln!("tasnote: scan failed: {e:#}"),
-    }
-}
-
 /// The file is saved already, so an index problem must not look like a lost save.
-fn index_saved(shared: &Shared, rel: &str, content: &str) {
-    if let Err(e) = lock(&shared.index).update_file(rel, content) {
+fn index_saved(shared: &Shared, index: &mut Index, rel: &str, content: &str) {
+    let config = lock(&shared.index_config).clone();
+    if !config.enabled || tas_index::Rules::new(&shared.root, &config.exclude).excluded(rel, false)
+    {
+        return;
+    }
+    if let Err(e) = index.update_file(rel, content) {
         eprintln!("tasnote: cannot index {rel}: {e:#}");
     }
 }
 
+fn sync_options(device: String, config: &Config) -> tas_sync::SyncOptions {
+    tas_sync::SyncOptions {
+        device,
+        exclude: config.sync_exclude.clone(),
+    }
+}
+
 fn run_sync(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     backend: &BackendConfig,
-    device: String,
+    options: tas_sync::SyncOptions,
     credentials: &Credentials,
     passphrase: &str,
 ) -> Result<SyncSummary, String> {
-    let options = tas_sync::SyncOptions {
-        device,
-        exclude: Vec::new(),
-    };
     let report = tas_sync::Vault::connect(backend, credentials, passphrase)
         .and_then(|vault| vault.sync(&shared.root, &options))
         .map_err(|e| e.to_string())?;
-    let changed: Vec<&String> = report
+    let changed: BTreeSet<String> = report
         .downloaded
         .iter()
         .chain(&report.deleted_local)
+        .cloned()
         .collect();
-    if !changed.is_empty() || !report.conflicts.is_empty() {
-        for path in changed {
-            let _ = shared.events.send(Event::FileChangedOnDisk(path.clone()));
-            // Reported here, so the watcher must not report it a second time.
-            if let Ok(bytes) = std::fs::read(shared.root.join(path)) {
-                lock(&shared.seen).insert(path.clone(), hash(&bytes));
-            }
-        }
-        rescan(shared);
+    watch::apply(shared, changed);
+    // Conflicts leave new copies behind.
+    if !report.conflicts.is_empty() {
+        indexing::rescan(shared);
     }
     Ok(SyncSummary {
         uploaded: report.uploaded.len(),
@@ -388,6 +405,11 @@ fn run_sync(
 
 impl Service {
     pub(crate) fn open(root: &Path) -> anyhow::Result<Self> {
+        Self::open_paused(root, false)
+    }
+
+    /// `paused`: the first build waits for a resume.
+    pub(crate) fn open_paused(root: &Path, paused: bool) -> anyhow::Result<Self> {
         let root = root
             .canonicalize()
             .with_context(|| format!("cannot open {}", root.display()))?;
@@ -399,7 +421,8 @@ impl Service {
         }
         let config = load_config(&root)?;
         let device = device_id(&dot.join("device"))?;
-        let index = Index::open(&root, &db_path(&root))?;
+        let mut index = Index::open(&root, &db_path(&root))?;
+        index.set_options(indexing::options(&config.index));
         let (events, receiver) = channel();
         let shared = Arc::new(Shared {
             root,
@@ -407,20 +430,24 @@ impl Service {
             writer: Mutex::default(),
             events,
             seen: Mutex::default(),
+            index_config: Mutex::new(config.index.clone()),
+            control: indexing::Control::default(),
             syncing: AtomicBool::new(false),
         });
         // Without a watcher the folder is still usable, so this is not fatal.
         let watcher = watch::start(&shared)
             .map_err(|e| eprintln!("tasnote: no file watcher: {e:#}"))
             .ok();
-        let background = Arc::clone(&shared);
-        std::thread::spawn(move || rescan(&background));
+        if paused {
+            shared.control.update(|s| s.set_paused(true));
+        }
+        indexing::start(&shared);
         Ok(Self {
             mode: detect_mode(&shared.root),
             shared,
             device,
             config: Mutex::new(config),
-            receiver: Some(receiver),
+            receiver: Mutex::new(Some(receiver)),
             _watcher: watcher,
         })
     }
@@ -433,14 +460,75 @@ impl Service {
         self.mode
     }
 
-    pub(crate) fn take_events(&mut self) -> Option<Receiver<Event>> {
-        self.receiver.take()
+    pub(crate) fn take_events(&self) -> Option<Receiver<Event>> {
+        lock(&self.receiver).take()
     }
 
     pub(crate) fn tree(&self, expanded: &HashSet<String>) -> Vec<TreeEntry> {
         let mut out = Vec::new();
         list(self.root(), "", 0, expanded, &mut out);
         out
+    }
+
+    pub(crate) fn list_dir(&self, dir: &str) -> anyhow::Result<Vec<DirEntry>> {
+        let abs = if dir.is_empty() {
+            self.root().to_path_buf()
+        } else {
+            resolve(self.root(), dir)?
+        };
+        ensure!(abs.is_dir(), "not a folder: {dir:?}");
+        // A Folder (IDE mode) follows its ignore files; a Vault shows every file. The
+        // `index.exclude` patterns are for the index only.
+        let mut walk = ignore::WalkBuilder::new(&abs);
+        walk.max_depth(Some(1)).hidden(false).require_git(false);
+        if self.mode == Mode::Notebook {
+            walk.standard_filters(false);
+        }
+        let mut out: Vec<DirEntry> = walk
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.depth() == 1)
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                if HIDDEN.contains(&name.as_str()) {
+                    return None;
+                }
+                // The entry's type does not follow a link.
+                let is_dir = e.file_type().is_some_and(|t| t.is_dir())
+                    || e.path_is_symlink() && e.path().is_dir();
+                let has_children = is_dir && has_entries(e.path());
+                let path = if dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                };
+                Some(DirEntry {
+                    path,
+                    name,
+                    is_dir,
+                    has_children,
+                })
+            })
+            .collect();
+        out.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
+        Ok(out)
+    }
+
+    pub(crate) fn index_state(&self) -> IndexState {
+        self.shared.control.state(|| self.with_index(Index::totals))
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.shared.control.update(|s| s.set_paused(paused));
+    }
+
+    pub(crate) fn cancel_indexing(&self) {
+        self.shared.control.cancel();
+    }
+
+    pub(crate) fn reindex(&self) {
+        self.set_paused(false);
+        indexing::start(&self.shared);
     }
 
     pub(crate) fn read(&self, rel: &str) -> anyhow::Result<String> {
@@ -453,19 +541,23 @@ impl Service {
         // Recorded before the write, so the watcher cannot see the file first.
         lock(&self.shared.seen).insert(rel.to_owned(), hash(content.as_bytes()));
         write_atomic(&path, content.as_bytes()).with_context(|| format!("cannot save {rel}"))?;
-        match self.shared.writer.try_lock() {
-            Ok(_writing) => index_saved(&self.shared, rel, content),
-            // A scan is writing. Do not stop the UI: index what is on disk after the scan.
-            Err(_) => {
+        let free = try_lock(&self.shared.writer)
+            .and_then(|writing| Some((writing, try_lock(&self.shared.index)?)));
+        match free {
+            Some((_writing, mut index)) => index_saved(&self.shared, &mut index, rel, content),
+            // A scan writes or a query runs. Do not stop the UI: index what is on disk later.
+            None => {
                 let shared = Arc::clone(&self.shared);
                 let rel = rel.to_owned();
                 std::thread::spawn(move || {
                     let _writing = lock(&shared.writer);
                     if let Ok(content) = std::fs::read_to_string(shared.root.join(&rel)) {
-                        index_saved(&shared, &rel, &content);
+                        index_saved(&shared, &mut lock(&shared.index), &rel, &content);
                         let _ = shared.events.send(Event::IndexUpdated {
                             indexed: 1,
                             removed: 0,
+                            progress: false,
+                            tree: false,
                         });
                     }
                 });
@@ -511,12 +603,22 @@ impl Service {
     pub(crate) fn set_config(&self, config: Config) -> anyhow::Result<()> {
         let mut current = lock(&self.config);
         write_config(self.root(), &config)?;
+        if current.index != config.index {
+            *lock(&self.shared.index_config) = config.index.clone();
+            lock(&self.shared.index).set_options(indexing::options(&config.index));
+            indexing::start(&self.shared);
+        }
         *current = config;
         Ok(())
     }
 
     pub(crate) fn quick_open(&self, query: &str, limit: usize) -> Vec<String> {
-        rank(self.with_index(Index::files), query, limit)
+        let cap = limit.max(2000);
+        rank(
+            self.with_index(|i| i.path_candidates(query, cap)),
+            query,
+            limit,
+        )
     }
 
     pub(crate) fn with_index<T: Default>(&self, f: impl FnOnce(&Index) -> anyhow::Result<T>) -> T {
@@ -528,8 +630,9 @@ impl Service {
 
     pub(crate) fn sync_now(&self, credentials: Credentials, passphrase: String) {
         let shared = Arc::clone(&self.shared);
-        let backend = self.config().sync;
-        let device = self.device.clone();
+        let config = self.config();
+        let options = sync_options(self.device.clone(), &config);
+        let backend = config.sync;
         std::thread::spawn(move || {
             let result = match backend {
                 None => Err("sync is not configured".to_owned()),
@@ -537,7 +640,7 @@ impl Service {
                     Err("a sync is already running".to_owned())
                 }
                 Some(backend) => {
-                    let result = run_sync(&shared, &backend, device, &credentials, &passphrase);
+                    let result = run_sync(&shared, &backend, options, &credentials, &passphrase);
                     shared.syncing.store(false, Ordering::SeqCst);
                     result
                 }
@@ -556,6 +659,13 @@ impl Service {
             .with_context(|| format!("cannot start {program}"))?;
         std::thread::spawn(move || child.wait());
         Ok(())
+    }
+}
+
+impl Drop for Service {
+    /// The build thread must not outlive the folder.
+    fn drop(&mut self) {
+        self.shared.control.cancel();
     }
 }
 

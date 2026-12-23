@@ -1,25 +1,18 @@
-//! Sync settings dialog, "Sync Now", automatic sync and the keychain.
+//! "Sync Now", automatic sync, saving the sync settings and the keychain. The settings themselves
+//! are in the SettingsWindow ([`crate::settings`]).
 //!
 //! The destination lives in `.tasnote/config.toml` (through `Workspace::set_config`). The access
 //! key, the secret and the passphrase live in one macOS Keychain item: service `TasNote`,
 //! account = the folder path.
 
 use crate::app::TasApp;
-use gpui::{
-    AppContext as _, Context, Entity, ParentElement as _, PathPromptOptions, Styled as _,
-    WeakEntity, Window, div,
-};
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::dialog::{DialogAction, DialogClose, DialogFooter};
-use gpui_component::input::{Input, InputState};
-use gpui_component::notification::Notification;
-use gpui_component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use crate::settings;
+use crate::status_bar::{Level, SyncState, TaskMeter};
+use gpui::{Context, Window};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::Duration;
-use tas_workspace::{BackendConfig, Config, Credentials, SyncSummary};
+use tas_workspace::{Credentials, SyncSummary};
 
 pub const SERVICE: &str = "TasNote";
 
@@ -70,64 +63,113 @@ mod keychain {
     }
 }
 
+pub use keychain::load as load_secrets;
+
+enum Start {
+    Started,
+    NotSetUp,
+    Locked,
+}
+
 /// Starts a sync, or opens the settings when the destination or the passphrase is missing.
 pub fn sync_now(app: &mut TasApp, window: &mut Window, cx: &mut Context<TasApp>) {
     let Some(root) = app.root().map(Path::to_path_buf) else {
         return;
     };
+    if app.sync_state == SyncState::Syncing {
+        return;
+    }
     app.bg(
         window,
         cx,
         move |ws| {
             if ws.config().sync.is_none() {
-                return false;
+                return Start::NotSetUp;
             }
             let secrets = keychain::load(&root);
             if secrets.passphrase.is_empty() {
-                return false;
+                return Start::Locked;
             }
             let credentials = Credentials {
                 access_key_id: secrets.access_key_id,
                 secret_access_key: secrets.secret_access_key,
             };
             ws.sync_now(credentials, secrets.passphrase);
-            true
+            Start::Started
         },
         |this, started, window, cx| {
-            if !started {
-                open_settings(this, window, cx);
+            match started {
+                Start::Started => {
+                    this.sync_state = SyncState::Syncing;
+                    this.meters.retain(|m| m.id != "sync");
+                    this.meters.push(TaskMeter {
+                        id: "sync",
+                        label: "Syncing".into(),
+                        progress: None,
+                        cancel: None,
+                    });
+                }
+                Start::NotSetUp => settings::open(this, window, cx),
+                Start::Locked => {
+                    this.sync_state = SyncState::Locked;
+                    settings::open(this, window, cx);
+                }
             }
+            cx.notify();
         },
     )
     .detach();
 }
 
 pub fn sync_finished(
+    app: &mut TasApp,
     result: Result<SyncSummary, String>,
-    window: &mut Window,
     cx: &mut Context<TasApp>,
 ) {
-    let note = match result {
-        Ok(s) if s.conflicts.is_empty() => {
-            Notification::success(format!("Synced: {} up, {} down", s.uploaded, s.downloaded))
-        }
-        Ok(s) => Notification::warning(format!(
-            "Synced with {} conflict(s): {}",
-            s.conflicts.len(),
-            s.conflicts.join(", ")
-        )),
-        Err(err) => Notification::error(format!("Sync failed: {err}")),
-    };
-    window.push_notification(note.title("Sync"), cx);
+    app.meters.retain(|m| m.id != "sync");
+    let (state, level, text) = outcome(result);
+    app.sync_state = state;
+    app.notify(level, text, cx);
 }
 
-/// Restarts the automatic sync timer from `sync_interval_minutes` (0 = off).
-pub fn schedule_auto_sync(app: &mut TasApp, window: &mut Window, cx: &mut Context<TasApp>) {
+fn outcome(result: Result<SyncSummary, String>) -> (SyncState, Level, String) {
+    match result {
+        Ok(s) if s.conflicts.is_empty() => (
+            SyncState::UpToDate,
+            Level::Info,
+            format!("Synced: {} up, {} down", s.uploaded, s.downloaded),
+        ),
+        Ok(s) => (
+            SyncState::Conflicts(s.conflicts.len()),
+            Level::Warning,
+            format!(
+                "Synced with {} conflict(s): {}",
+                s.conflicts.len(),
+                s.conflicts.join(", ")
+            ),
+        ),
+        Err(err) => (
+            SyncState::Error,
+            Level::Error,
+            format!("Sync failed: {err}"),
+        ),
+    }
+}
+
+/// Shows whether sync is set up, and restarts the automatic sync timer from
+/// `sync_interval_minutes` (0 = off).
+pub fn refresh_sync(app: &mut TasApp, window: &mut Window, cx: &mut Context<TasApp>) {
     app.bg(
         window,
         cx,
         |ws| ws.config(),
         |this, config, window, cx| {
+            if config.sync.is_none() {
+                this.sync_state = SyncState::Off;
+            } else if this.sync_state != SyncState::Syncing {
+                this.sync_state = SyncState::Ready;
+            }
+            cx.notify();
             let minutes = u64::from(config.sync_interval_minutes);
             if config.sync.is_none() || minutes == 0 {
                 this.auto_sync = gpui::Task::ready(());
@@ -148,276 +190,11 @@ pub fn schedule_auto_sync(app: &mut TasApp, window: &mut Window, cx: &mut Contex
     .detach();
 }
 
-/// The text fields of the dialog.
-struct Fields {
-    bucket: Entity<InputState>,
-    region: Entity<InputState>,
-    endpoint: Entity<InputState>,
-    prefix: Entity<InputState>,
-    folder: Entity<InputState>,
-    access_key: Entity<InputState>,
-    secret: Entity<InputState>,
-    passphrase: Entity<InputState>,
-    interval: Entity<InputState>,
-}
-
-impl Fields {
-    fn backend(&self, s3: bool, cx: &gpui::App) -> BackendConfig {
-        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        if s3 {
-            BackendConfig::S3 {
-                bucket: value(&self.bucket),
-                region: value(&self.region),
-                endpoint: value(&self.endpoint),
-                prefix: value(&self.prefix),
-            }
-        } else {
-            BackendConfig::Fs {
-                root: value(&self.folder),
-            }
-        }
-    }
-
-    fn secrets(&self, cx: &gpui::App) -> Secrets {
-        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        Secrets {
-            access_key_id: value(&self.access_key),
-            secret_access_key: value(&self.secret),
-            passphrase: self.passphrase.read(cx).value().to_string(),
-        }
-    }
-}
-
-/// Loads the config and the secrets in the background, then shows the dialog.
-pub fn open_settings(app: &mut TasApp, window: &mut Window, cx: &mut Context<TasApp>) {
-    let Some(root) = app.root().map(Path::to_path_buf) else {
-        return;
-    };
-    let keychain_root = root.clone();
-    app.bg(
-        window,
-        cx,
-        move |ws| (ws.config(), keychain::load(&keychain_root)),
-        move |_, (config, secrets), window, cx| show_dialog(root, config, secrets, window, cx),
-    )
-    .detach();
-}
-
-fn show_dialog(
-    root: PathBuf,
-    config: Config,
-    secrets: Secrets,
-    window: &mut Window,
-    cx: &mut Context<TasApp>,
-) {
-    let (s3, bucket, region, endpoint, prefix, folder) = match &config.sync {
-        Some(BackendConfig::S3 {
-            bucket,
-            region,
-            endpoint,
-            prefix,
-        }) => (
-            true,
-            bucket.clone(),
-            region.clone(),
-            endpoint.clone(),
-            prefix.clone(),
-            String::new(),
-        ),
-        Some(BackendConfig::Fs { root }) => (
-            false,
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            root.clone(),
-        ),
-        None => (
-            true,
-            String::new(),
-            "auto".into(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ),
-    };
-    let mut field = |value: String, placeholder: &'static str, masked: bool| {
-        cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(placeholder)
-                .masked(masked)
-                .default_value(value)
-        })
-    };
-    let fields = Rc::new(Fields {
-        bucket: field(bucket, "my-bucket", false),
-        region: field(region, "us-east-1 or auto", false),
-        endpoint: field(
-            endpoint,
-            "empty for AWS; https://<account>.r2.cloudflarestorage.com",
-            false,
-        ),
-        prefix: field(prefix, "vaults/notes", false),
-        folder: field(folder, "", false),
-        access_key: field(secrets.access_key_id, "access key id", false),
-        secret: field(secrets.secret_access_key, "secret access key", true),
-        passphrase: field(secrets.passphrase, "vault passphrase", true),
-        interval: field(
-            config.sync_interval_minutes.to_string(),
-            "0 = only on request",
-            false,
-        ),
-    });
-    let s3 = Rc::new(Cell::new(s3));
-    let app = cx.weak_entity();
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let muted = cx.theme().muted_foreground;
-        let row = |label: &'static str, input: &Entity<InputState>| {
-            v_flex()
-                .gap_1()
-                .child(div().text_xs().text_color(muted).child(label))
-                .child(Input::new(input).small())
-        };
-        let kind_button = |id: &'static str, label: &'static str, is_s3: bool| {
-            let selected = s3.get() == is_s3;
-            let s3 = s3.clone();
-            let button = Button::new(id)
-                .small()
-                .label(label)
-                .on_click(move |_, window, _| {
-                    s3.set(is_s3);
-                    window.refresh();
-                });
-            if selected {
-                button.primary()
-            } else {
-                button.ghost()
-            }
-        };
-        let f = &fields;
-        let destination =
-            if s3.get() {
-                v_flex()
-                    .gap_2()
-                    .child(row("Bucket", &f.bucket))
-                    .child(row("Region", &f.region))
-                    .child(row(
-                        "Endpoint (S3-compatible, e.g. Cloudflare R2)",
-                        &f.endpoint,
-                    ))
-                    .child(row("Prefix", &f.prefix))
-                    .child(row("Access key id (stored in the Keychain)", &f.access_key))
-                    .child(row("Secret access key (stored in the Keychain)", &f.secret))
-            } else {
-                let folder = f.folder.read(cx).value();
-                let (input, app) = (f.folder.clone(), app.clone());
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child("Folder"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("choose-folder")
-                                    .small()
-                                    .label("Choose…")
-                                    .on_click(move |_, window, cx| {
-                                        choose_folder(input.clone(), app.clone(), window, cx)
-                                    }),
-                            )
-                            .child(div().min_w_0().truncate().text_sm().child(
-                                if folder.is_empty() {
-                                    "No folder chosen".into()
-                                } else {
-                                    folder
-                                },
-                            )),
-                    )
-            };
-        let (fields, s3, root, app) = (fields.clone(), s3.clone(), root.clone(), app.clone());
-        let base = config.clone();
-        dialog
-            .title("Sync Settings")
-            .w(gpui::px(520.))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(kind_button("kind-s3", "S3 / R2", true))
-                            .child(kind_button("kind-fs", "Folder", false)),
-                    )
-                    .child(destination)
-                    .child(row(
-                        "Passphrase (encrypts everything; stored in the Keychain)",
-                        &f.passphrase,
-                    ))
-                    .child(row("Automatic sync every N minutes", &f.interval)),
-            )
-            .footer(
-                DialogFooter::new()
-                    .child(DialogClose::new().trigger(|b| b.ghost().label("Cancel")))
-                    .child(DialogAction::new().child(Button::new("save").primary().label("Save"))),
-            )
-            .on_ok(move |_, window, cx| {
-                let config = Config {
-                    sync: Some(fields.backend(s3.get(), cx)),
-                    sync_interval_minutes: fields
-                        .interval
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .parse()
-                        .unwrap_or(0),
-                    ..base.clone()
-                };
-                let secrets = fields.secrets(cx);
-                let root = root.clone();
-                app.update(cx, |app, cx| {
-                    save_settings(app, root, config, secrets, window, cx)
-                })
-                .ok();
-                true
-            })
-    });
-}
-
-/// The folder panel of the dialog. Picking also stores the bookmark the sandbox needs.
-fn choose_folder(
-    input: Entity<InputState>,
-    app: WeakEntity<TasApp>,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) {
-    let paths = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some("Choose".into()),
-    });
-    window
-        .spawn(cx, async move |cx| {
-            if let Ok(Ok(Some(mut paths))) = paths.await
-                && let Some(path) = paths.pop()
-            {
-                cx.update(|window, cx| {
-                    let text = path.to_string_lossy().into_owned();
-                    input.update(cx, |input, cx| input.set_value(text, window, cx));
-                    app.update(cx, |app, cx| app.remember_sync_folder(&path, cx))
-                        .ok();
-                    window.refresh();
-                })
-                .ok();
-            }
-        })
-        .detach();
-}
-
-fn save_settings(
+/// Writes `edit` into the config as it is now, not into the copy the window opened with.
+pub fn save_settings(
     app: &mut TasApp,
     root: PathBuf,
-    config: Config,
+    edit: settings::SyncEdit,
     secrets: Secrets,
     window: &mut Window,
     cx: &mut Context<TasApp>,
@@ -426,19 +203,17 @@ fn save_settings(
         window,
         cx,
         move |ws| {
+            let mut config = ws.config();
+            edit.apply(&mut config);
             ws.set_config(config)?;
             keychain::store(&root, &secrets)
         },
         |this, saved, window, cx| match saved {
             Ok(()) => {
-                window.push_notification(Notification::success("Sync settings saved"), cx);
-                schedule_auto_sync(this, window, cx);
+                this.notify(Level::Info, "Sync settings saved", cx);
+                refresh_sync(this, window, cx);
             }
-            Err(err) => this.notify_error(
-                format!("Cannot save the sync settings: {err:#}"),
-                window,
-                cx,
-            ),
+            Err(err) => this.notify_error(format!("Cannot save the sync settings: {err:#}"), cx),
         },
     )
     .detach();
@@ -466,5 +241,17 @@ mod tests {
         let partial: Secrets = serde_json::from_str(r#"{"passphrase":"x"}"#).unwrap();
         assert_eq!(partial.passphrase, "x");
         assert!(partial.access_key_id.is_empty());
+    }
+
+    #[test]
+    fn sync_results_become_state_and_notice() {
+        let ok = outcome(Ok(SyncSummary::default()));
+        assert_eq!((ok.0, ok.1), (SyncState::UpToDate, Level::Info));
+        let conflicts = outcome(Ok(SyncSummary {
+            conflicts: vec!["a.md".into()],
+            ..SyncSummary::default()
+        }));
+        assert_eq!(conflicts.0, SyncState::Conflicts(1));
+        assert_eq!(outcome(Err("boom".into())).2, "Sync failed: boom");
     }
 }

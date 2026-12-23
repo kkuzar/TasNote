@@ -4,19 +4,38 @@
 //! index only, and previews are read from disk. References are kept only for names the project defines;
 //! the word index finds the files to reparse when such a name appears later.
 use crate::{Index, ScanReport};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::overrides::{Override, OverrideBuilder};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
-use tas_syntax::{Lang, RefKind, Reference};
+use tas_syntax::{FileSymbols, Lang, RefKind, Reference};
 
-const MAX_FILE: u64 = 2 * 1024 * 1024;
+/// A NUL byte in this many first bytes marks a binary file.
+const SNIFF: u64 = 8 * 1024;
+/// A name with more definitions than this is resolved in the same file only.
+const MANY: usize = 64;
+/// A scan batch also ends at this many bytes of source.
+const BATCH_BYTES: u64 = 16 * 1024 * 1024;
 const SKIP_DIRS: [&str; 4] = [".git", ".tasnote", "target", "node_modules"];
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
-  hash BLOB NOT NULL, note INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
+  hash BLOB NOT NULL, note INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+  name TEXT NOT NULL, lines INTEGER NOT NULL, pending INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS files_name ON files(name);
+CREATE INDEX IF NOT EXISTS files_pending ON files(pending) WHERE pending;
+CREATE TABLE IF NOT EXISTS totals(files INTEGER NOT NULL, lines INTEGER NOT NULL);
+INSERT INTO totals SELECT 0, 0 WHERE NOT EXISTS(SELECT 1 FROM totals);
+CREATE TRIGGER IF NOT EXISTS files_added AFTER INSERT ON files
+  BEGIN UPDATE totals SET files = files + 1, lines = lines + new.lines; END;
+CREATE TRIGGER IF NOT EXISTS files_gone AFTER DELETE ON files
+  BEGIN UPDATE totals SET files = files - 1, lines = lines - old.lines; END;
+CREATE VIRTUAL TABLE IF NOT EXISTS paths_fts USING fts5(path, content='', contentless_delete=1,
+  tokenize='trigram');
 CREATE TABLE IF NOT EXISTS headings(file INTEGER, text TEXT, anchor TEXT, start INTEGER, end INTEGER, line INTEGER);
 CREATE TABLE IF NOT EXISTS links(src INTEGER, target TEXT, wiki INTEGER, start INTEGER, end INTEGER, line INTEGER);
 CREATE TABLE IF NOT EXISTS tags(file INTEGER, tag TEXT);
@@ -64,7 +83,7 @@ fn family(path: &str) -> Option<Lang> {
 }
 
 /// Bump when SCHEMA changes.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub(crate) fn open(root: &Path, db_path: &Path) -> anyhow::Result<Index> {
     if let Some(dir) = db_path.parent() {
@@ -87,120 +106,374 @@ pub(crate) fn open(root: &Path, db_path: &Path) -> anyhow::Result<Index> {
     Ok(Index {
         root: root.to_path_buf(),
         db,
+        options: Default::default(),
     })
-}
-
-/// References of one parsed code file, waiting until all symbols of the batch are stored.
-struct Parsed {
-    file: i64,
-    path: String,
-    source: String,
-    refs: Vec<Reference>,
 }
 
 #[derive(Default)]
 struct Batch {
-    parsed: Vec<Parsed>,
     changed: HashSet<i64>,
     /// Symbol names that disappeared or appeared: their references need a new resolution.
     removed: HashSet<String>,
     added: HashSet<String>,
 }
 
-pub(crate) fn scan(i: &mut Index) -> anyhow::Result<ScanReport> {
-    let tx = i.db.transaction()?;
-    let mut known: HashMap<String, (i64, i64, i64)> = tx
-        .prepare("SELECT path, id, size, mtime FROM files")?
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
-        .collect::<Result<_, _>>()?;
-    let mut report = ScanReport::default();
-    let mut batch = Batch::default();
-    let walk = ignore::WalkBuilder::new(&i.root)
-        .hidden(false)
+/// The walk of the folder: ignore files, `exclude` patterns, never the build and app folders.
+/// `dir` is `root` or a folder inside it.
+pub fn walker(root: &Path, dir: &Path, exclude: &[String]) -> ignore::WalkBuilder {
+    let mut walk = ignore::WalkBuilder::new(dir);
+    walk.hidden(false)
         .require_git(false)
+        .overrides(overrides(root, exclude))
         .filter_entry(|e| {
             !(e.file_type().is_some_and(|t| t.is_dir())
                 && e.file_name()
                     .to_str()
                     .is_some_and(|n| SKIP_DIRS.contains(&n)))
-        })
-        .build();
-    // Unreadable entries are left out of the index.
-    for entry in walk.filter_map(Result::ok) {
+        });
+    walk
+}
+
+fn overrides(root: &Path, exclude: &[String]) -> Override {
+    let mut builder = OverrideBuilder::new(root);
+    for pattern in exclude {
+        if let Err(e) = builder.add(&format!("!{pattern}")) {
+            eprintln!("tasnote: bad exclude pattern {pattern:?}: {e}");
+        }
+    }
+    builder.build().unwrap_or_else(|_| Override::empty())
+}
+
+/// True for a note or a source file of a supported language.
+pub fn is_indexable(path: &str) -> bool {
+    kind_of(path).is_some()
+}
+
+/// The ignore rules for single paths, as the walk applies them: the ignore files of the folder
+/// and of all folders above it, `.git/info/exclude` of the root and the global gitignore. Close to the walk: there `.ignore` files go before `.gitignore`
+/// files of deeper folders. Keep it for one batch of changes: it caches the ignore files.
+pub struct Rules {
+    root: PathBuf,
+    exclude: Override,
+    global: Gitignore,
+    ignores: HashMap<PathBuf, Gitignore>,
+}
+
+impl Rules {
+    pub fn new(root: &Path, exclude: &[String]) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            exclude: overrides(root, exclude),
+            global: GitignoreBuilder::new("").build_global().0,
+            ignores: HashMap::new(),
+        }
+    }
+
+    pub fn excluded(&mut self, rel_path: &str, is_dir: bool) -> bool {
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        let mut path = self.root.clone();
+        for (n, part) in parts.iter().enumerate() {
+            let is_dir = is_dir || n + 1 < parts.len();
+            path.push(part);
+            if (is_dir && SKIP_DIRS.contains(part))
+                || self.exclude.matched(&path, is_dir).is_ignore()
+            {
+                return true;
+            }
+            // The deepest ignore file that says something wins; the global one comes last.
+            let mut decided = false;
+            for dir in path.ancestors().skip(1) {
+                let root = &self.root;
+                let rules = self.ignores.entry(dir.to_path_buf()).or_insert_with(|| {
+                    let mut builder = GitignoreBuilder::new(dir);
+                    if dir == root {
+                        builder.add(dir.join(".git/info/exclude"));
+                    }
+                    builder.add(dir.join(".gitignore"));
+                    builder.add(dir.join(".ignore"));
+                    builder.build().unwrap_or_else(|_| Gitignore::empty())
+                });
+                let found = rules.matched(&path, is_dir);
+                if found.is_ignore() {
+                    return true;
+                }
+                if found.is_whitelist() {
+                    decided = true;
+                    break;
+                }
+            }
+            if !decided && self.global.matched(&path, is_dir).is_ignore() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct Known {
+    id: i64,
+    size: i64,
+    mtime: i64,
+    hash: [u8; 32],
+}
+
+/// A scan in progress. First every new or changed file is stored (searchable at once), then
+/// files that are gone are removed, then references are resolved.
+pub struct Scanner {
+    walk: ignore::Walk,
+    walked: bool,
+    /// Files in the index that the walk has not met.
+    known: HashMap<String, Known>,
+    /// The index was empty: no stored reference can be out of date.
+    fresh: bool,
+    /// Files the walk has met.
+    seen: usize,
+    /// Code files whose references are not resolved yet.
+    pending: usize,
+    pub report: ScanReport,
+}
+
+impl Scanner {
+    /// Files done so far: a stored file whose references are still open counts as half.
+    pub fn done_files(&self) -> usize {
+        self.seen.saturating_sub(self.pending.div_ceil(2))
+    }
+}
+
+pub(crate) fn scanner(i: &Index) -> anyhow::Result<Scanner> {
+    let known: HashMap<String, Known> =
+        i.db.prepare("SELECT path, id, size, mtime, hash FROM files")?
+            .query_map([], |r| {
+                let known = Known {
+                    id: r.get(1)?,
+                    size: r.get(2)?,
+                    mtime: r.get(3)?,
+                    hash: r.get(4)?,
+                };
+                Ok((r.get(0)?, known))
+            })?
+            .collect::<Result<_, _>>()?;
+    let pending: i64 =
+        i.db.query_row("SELECT COUNT(*) FROM files WHERE pending", [], |r| r.get(0))?;
+    Ok(Scanner {
+        walk: walker(&i.root, &i.root, &i.options.exclude).build(),
+        walked: false,
+        fresh: known.is_empty(),
+        known,
+        seen: 0,
+        pending: pending as usize,
+        report: ScanReport::default(),
+    })
+}
+
+/// A file the walk found new or with another size or time.
+struct Found {
+    path: String,
+    size: i64,
+    mtime: i64,
+    old: Option<[u8; 32]>,
+}
+
+pub(crate) fn step(i: &mut Index, s: &mut Scanner) -> anyhow::Result<bool> {
+    let batch_files = i.options.batch_files.max(1);
+    if !s.walked {
+        store_step(i, s, batch_files)?;
+    } else if !s.known.is_empty() {
+        let tx = i.db.transaction()?;
+        let mut batch = Batch::default();
+        let gone: Vec<String> = s.known.keys().take(batch_files).cloned().collect();
+        for path in gone {
+            // Another write since the scan began gave the path a new id: leave it.
+            if let Some(known) = s.known.remove(&path)
+                && file_id(&tx, &path)? == Some(known.id)
+            {
+                delete(&tx, &mut batch, known.id)?;
+                s.report.removed += 1;
+            }
+        }
+        fix_names(&tx, &batch, &mut Cache::default())?;
+        tx.commit()?;
+    } else {
+        return resolve_step(i, s, batch_files);
+    }
+    Ok(false)
+}
+
+fn store_step(i: &mut Index, s: &mut Scanner, batch_files: usize) -> anyhow::Result<()> {
+    let max = i.options.max_file_bytes;
+    let (mut found, mut bytes, mut looked) = (Vec::new(), 0, 0);
+    while found.len() < batch_files && bytes < BATCH_BYTES && looked < batch_files * 10 {
+        let Some(entry) = s.walk.next() else {
+            s.walked = true;
+            break;
+        };
+        // Unreadable entries are left out of the index.
+        let Ok(entry) = entry else { continue };
+        looked += 1;
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
         let Some(path) = relative(&i.root, entry.path()) else {
             continue;
         };
-        let Ok(meta) = entry.metadata() else { continue };
-        if kind_of(&path).is_none() || meta.len() > MAX_FILE {
+        if kind_of(&path).is_none() {
             continue;
         }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > max {
+            continue;
+        }
+        s.seen += 1;
         let size = meta.len() as i64;
         let mtime = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos() as i64);
-        if known
-            .get(&path)
-            .is_some_and(|&(_, s, m)| (s, m) == (size, mtime))
-        {
-            known.remove(&path);
-            report.unchanged += 1;
+        let old = s.known.get(&path);
+        if old.is_some_and(|k| (k.size, k.mtime) == (size, mtime)) {
+            s.known.remove(&path);
+            s.report.unchanged += 1;
             continue;
         }
-        let Some(content) = read_text(entry.path()) else {
-            continue;
-        };
-        known.remove(&path);
-        if put(&tx, &mut batch, &path, content, size, mtime)? {
-            report.indexed += 1;
-        } else {
-            report.unchanged += 1;
+        bytes += meta.len();
+        found.push(Found {
+            old: old.map(|k| k.hash),
+            path,
+            size,
+            mtime,
+        });
+    }
+
+    let root = &i.root;
+    let read = parallel(&found, |f| {
+        let content = read_text(&root.join(&f.path))?;
+        let hash = blake3::hash(content.as_bytes());
+        // `None` inside: the content did not change, so it needs no parse.
+        let parsed = (f.old != Some(*hash.as_bytes()))
+            .then(|| Prepared::new(&f.path, content))
+            .flatten();
+        Some(parsed)
+    });
+
+    let tx = i.db.transaction()?;
+    let mut batch = Batch::default();
+    for (f, read) in found.iter().zip(read) {
+        // Binary and unreadable files stay in `known`, so their old entry is removed.
+        let Some(read) = read else { continue };
+        s.known.remove(&f.path);
+        match read {
+            Some(file) if put(&tx, &mut batch, &f.path, &file, f.size, f.mtime, true)? => {
+                s.report.indexed += 1;
+                s.pending += usize::from(matches!(file.data, Data::Code { .. }));
+            }
+            _ => {
+                tx.prepare_cached("UPDATE files SET size = ?, mtime = ? WHERE path = ?")?
+                    .execute(params![f.size, f.mtime, f.path])?;
+                s.report.unchanged += 1;
+            }
         }
     }
-    for &(id, ..) in known.values() {
-        delete(&tx, &mut batch, id)?;
-        report.removed += 1;
+    if !s.fresh {
+        // Unchanged files that use a new name are resolved again at the end.
+        for file in fix_names(&tx, &batch, &mut Cache::default())? {
+            s.pending += tx
+                .prepare_cached("UPDATE files SET pending = 1 WHERE id = ? AND NOT pending")?
+                .execute([file])?;
+        }
     }
-    resolve(&tx, &i.root, batch)?;
     tx.commit()?;
-    Ok(report)
+    Ok(())
+}
+
+fn resolve_step(i: &mut Index, s: &mut Scanner, batch_files: usize) -> anyhow::Result<bool> {
+    let files: Vec<(i64, String)> =
+        i.db.prepare_cached("SELECT id, path FROM files WHERE pending LIMIT ?")?
+            .query_map([batch_files as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+    if files.is_empty() {
+        s.pending = 0;
+        return Ok(true);
+    }
+    let root = &i.root;
+    let parsed = parallel(&files, |(id, path)| Parsed::read(root, *id, path));
+    let tx = i.db.transaction()?;
+    let mut cache = Cache::default();
+    for ((id, _), parsed) in files.iter().zip(parsed) {
+        clear_refs(&tx, *id)?;
+        if let Some(parsed) = parsed {
+            insert_refs(&tx, &mut cache, &parsed)?;
+        }
+        tx.prepare_cached("UPDATE files SET pending = 0 WHERE id = ?")?
+            .execute([id])?;
+    }
+    tx.commit()?;
+    s.pending = s.pending.saturating_sub(files.len());
+    Ok(false)
+}
+
+/// `map` over the items on up to half of the cores (the UI needs the rest), in order.
+fn parallel<T: Sync, R: Send>(items: &[T], map: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 6));
+    let chunk = items.len().div_ceil(threads).max(1);
+    if items.len() <= 8 {
+        return items.iter().map(map).collect();
+    }
+    let map = &map;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(map).collect::<Vec<R>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
 }
 
 pub(crate) fn update_file(i: &mut Index, path: &str, content: &str) -> anyhow::Result<bool> {
     if kind_of(path).is_none() {
         return Ok(false);
     }
-    if content.len() as u64 > MAX_FILE || content.contains('\0') {
-        remove_file(i, path)?;
+    let binary = content.contains('\0');
+    if content.len() as u64 > i.options.max_file_bytes || binary {
+        remove_files(i, &[path.to_owned()])?;
         return Ok(false);
     }
+    let Some(file) = Prepared::new(path, content.to_owned()) else {
+        return Ok(false);
+    };
     let tx = i.db.transaction()?;
     let mut batch = Batch::default();
     // mtime 0: the next scan compares the hash with what is on disk.
-    let changed = put(
-        &tx,
-        &mut batch,
-        path,
-        content.to_owned(),
-        content.len() as i64,
-        0,
-    )?;
-    resolve(&tx, &i.root, batch)?;
+    let changed = put(&tx, &mut batch, path, &file, content.len() as i64, 0, false)?;
+    let mut cache = Cache::default();
+    for id in fix_names(&tx, &batch, &mut cache)? {
+        let path: String =
+            tx.query_row("SELECT path FROM files WHERE id = ?", [id], |r| r.get(0))?;
+        if let Some(parsed) = Parsed::read(&i.root, id, &path) {
+            clear_refs(&tx, id)?;
+            insert_refs(&tx, &mut cache, &parsed)?;
+        }
+    }
+    if changed && let Data::Code { found, .. } = file.data {
+        let id = file_id(&tx, path)?.unwrap_or_default();
+        insert_refs(&tx, &mut cache, &Parsed::new(id, path, file.content, found))?;
+    }
     tx.commit()?;
     Ok(changed)
 }
 
-pub(crate) fn remove_file(i: &mut Index, path: &str) -> anyhow::Result<()> {
+pub(crate) fn remove_files(i: &mut Index, paths: &[String]) -> anyhow::Result<()> {
     let tx = i.db.transaction()?;
     let mut batch = Batch::default();
-    if let Some(id) = file_id(&tx, path)? {
-        delete(&tx, &mut batch, id)?;
+    for path in paths {
+        if let Some(id) = file_id(&tx, path)? {
+            delete(&tx, &mut batch, id)?;
+        }
     }
-    resolve(&tx, &i.root, batch)?;
+    fix_names(&tx, &batch, &mut Cache::default())?;
     tx.commit()?;
     Ok(())
 }
@@ -222,31 +495,61 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 
 /// The content of a text file; `None` for unreadable or binary files.
 fn read_text(path: &Path) -> Option<String> {
-    String::from_utf8(std::fs::read(path).ok()?)
-        .ok()
-        .filter(|s| !s.contains('\0'))
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file).take(SNIFF).read_to_end(&mut bytes).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    file.read_to_end(&mut bytes).ok()?;
+    String::from_utf8(bytes).ok().filter(|s| !s.contains('\0'))
 }
 
-/// Stores one file unless its hash is unchanged.
+/// A parsed file, ready to store. Parsing needs no database, so a scan does it in parallel.
+struct Prepared {
+    content: String,
+    hash: [u8; 32],
+    data: Data,
+}
+
+enum Data {
+    Note(tas_doc::Document),
+    Code { found: FileSymbols, words: String },
+}
+
+impl Prepared {
+    fn new(path: &str, content: String) -> Option<Self> {
+        let data = match kind_of(path)? {
+            Kind::Note(format) => Data::Note(tas_doc::parse(&content, format)),
+            Kind::Code(lang) => Data::Code {
+                found: tas_syntax::extract(lang, &content),
+                words: tas_syntax::words(&content).join(" "),
+            },
+        };
+        Some(Self {
+            hash: *blake3::hash(content.as_bytes()).as_bytes(),
+            content,
+            data,
+        })
+    }
+}
+
+/// Stores one file unless its hash is unchanged. `pending`: its references come later.
 fn put(
     db: &Connection,
     batch: &mut Batch,
     path: &str,
-    content: String,
+    new: &Prepared,
     size: i64,
     mtime: i64,
+    pending: bool,
 ) -> anyhow::Result<bool> {
-    let Some(kind) = kind_of(path) else {
-        return Ok(false);
-    };
-    let hash = blake3::hash(content.as_bytes());
     let old: Option<(i64, [u8; 32])> = db
-        .query_row("SELECT id, hash FROM files WHERE path = ?", [path], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .prepare_cached("SELECT id, hash FROM files WHERE path = ?")?
+        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     if let Some((id, old_hash)) = old {
-        if old_hash == *hash.as_bytes() {
+        if old_hash == new.hash {
             db.execute(
                 "UPDATE files SET size = ?, mtime = ? WHERE id = ?",
                 params![size, mtime, id],
@@ -255,19 +558,28 @@ fn put(
         }
         delete(db, batch, id)?;
     }
-    db.prepare_cached("INSERT INTO files(path, hash, note, size, mtime) VALUES(?, ?, ?, ?, ?)")?
-        .execute(params![
-            path,
-            hash.as_bytes(),
-            matches!(kind, Kind::Note(_)),
-            size,
-            mtime
-        ])?;
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    db.prepare_cached(
+        "INSERT INTO files(path, hash, note, size, mtime, name, lines, pending)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+    )?
+    .execute(params![
+        path,
+        new.hash,
+        matches!(new.data, Data::Note(_)),
+        size,
+        mtime,
+        name,
+        new.content.lines().count() as i64,
+        pending && matches!(new.data, Data::Code { .. })
+    ])?;
     let file = db.last_insert_rowid();
+    db.prepare_cached("INSERT INTO paths_fts(rowid, path) VALUES(?, ?)")?
+        .execute(params![file, path])?;
     batch.changed.insert(file);
-    match kind {
-        Kind::Note(format) => put_note(db, file, path, &content, format)?,
-        Kind::Code(lang) => put_code(db, batch, file, path, content, lang)?,
+    match &new.data {
+        Data::Note(doc) => put_note(db, file, path, &new.content, doc)?,
+        Data::Code { found, words } => put_code(db, batch, file, found, words)?,
     }
     Ok(true)
 }
@@ -277,9 +589,8 @@ fn put_note(
     file: i64,
     path: &str,
     content: &str,
-    format: tas_doc::Format,
+    doc: &tas_doc::Document,
 ) -> anyhow::Result<()> {
-    let doc = tas_doc::parse(content, format);
     let newlines: Vec<usize> = content.match_indices('\n').map(|(i, _)| i).collect();
     let line = |at: usize| newlines.partition_point(|&n| n < at) as i64;
     for h in &doc.headings {
@@ -329,14 +640,10 @@ fn put_code(
     db: &Connection,
     batch: &mut Batch,
     file: i64,
-    path: &str,
-    source: String,
-    lang: Lang,
+    found: &FileSymbols,
+    words: &str,
 ) -> anyhow::Result<()> {
-    let found = tas_syntax::extract(lang, &source);
-    let mut definitions = HashSet::new();
-    for s in found.symbols {
-        definitions.insert(s.name_range.start);
+    for s in &found.symbols {
         db.prepare_cached(
             "INSERT INTO symbols(file, name, qname, kind, name_start, name_end, line, signature)
              VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
@@ -353,18 +660,10 @@ fn put_code(
         ])?;
         db.prepare_cached("INSERT INTO symbols_fts(rowid, name, qname) VALUES(?, ?, ?)")?
             .execute(params![db.last_insert_rowid(), s.name, s.qualified_name])?;
-        batch.added.insert(s.name);
+        batch.added.insert(s.name.clone());
     }
     db.prepare_cached("INSERT INTO words_fts(rowid, words) VALUES(?, ?)")?
-        .execute(params![file, tas_syntax::words(&source).join(" ")])?;
-    let mut refs = found.references;
-    refs.retain(|r| !definitions.contains(&r.name_range.start));
-    batch.parsed.push(Parsed {
-        file,
-        path: path.to_owned(),
-        source,
-        refs,
-    });
+        .execute(params![file, words])?;
     Ok(())
 }
 
@@ -380,6 +679,7 @@ fn delete(db: &Connection, batch: &mut Batch, file: i64) -> anyhow::Result<()> {
     }
     for sql in [
         "DELETE FROM notes_fts WHERE rowid = ?",
+        "DELETE FROM paths_fts WHERE rowid = ?",
         "DELETE FROM words_fts WHERE rowid = ?",
         "DELETE FROM headings WHERE file = ?",
         "DELETE FROM links WHERE src = ?",
@@ -410,20 +710,26 @@ pub(crate) struct Site<'a> {
     pub imports: &'a HashSet<String>,
 }
 
-pub(crate) fn candidates(db: &Connection, name: &str) -> rusqlite::Result<Vec<Candidate>> {
+pub(crate) fn candidates(
+    db: &Connection,
+    name: &str,
+    from: Option<&str>,
+) -> rusqlite::Result<Vec<Candidate>> {
     db.prepare_cached(
         "SELECT s.id, s.file, f.path, s.qname FROM symbols s JOIN files f ON f.id = s.file
-         WHERE s.name = ? ORDER BY f.path, s.name_start",
+         WHERE s.name = ?1 ORDER BY f.path IS ?2 DESC, f.path, s.name_start LIMIT ?3",
     )?
-    .query_map([name], |r| {
-        Ok(Candidate {
-            id: r.get(0)?,
-            file: r.get(1)?,
-            path: r.get(2)?,
-            qname: r.get(3)?,
-        })
-    })?
+    .query_map(params![name, from, crate::query::DEFINITIONS], candidate)?
     .collect()
+}
+
+fn candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
+    Ok(Candidate {
+        id: r.get(0)?,
+        file: r.get(1)?,
+        path: r.get(2)?,
+        qname: r.get(3)?,
+    })
 }
 
 pub(crate) fn imports(db: &Connection, file: i64) -> rusqlite::Result<HashSet<String>> {
@@ -507,6 +813,8 @@ fn qualifier(source: &str, name_start: usize) -> Option<&str> {
     Some(&before[start..]).filter(|q| !q.is_empty())
 }
 
+/// The definitions of a name for the resolver: at most `MANY` + 1 of them, so that a name
+/// with thousands of definitions does not cost thousands of rows at each use.
 #[derive(Default)]
 struct Cache(HashMap<String, Rc<Vec<Candidate>>>);
 
@@ -515,20 +823,87 @@ impl Cache {
         if let Some(found) = self.0.get(name) {
             return Ok(found.clone());
         }
-        let found = Rc::new(candidates(db, name)?);
+        let mut found: Vec<Candidate> = db
+            .prepare_cached(
+                "SELECT s.id, s.file, f.path, s.qname FROM symbols s JOIN files f ON f.id = s.file
+                 WHERE s.name = ? LIMIT ?",
+            )?
+            .query_map(params![name, MANY as i64 + 1], candidate)?
+            .collect::<Result<_, _>>()?;
+        found.sort_by(|a, b| a.path.cmp(&b.path).then(a.id.cmp(&b.id)));
+        let found = Rc::new(found);
         self.0.insert(name.to_owned(), found.clone());
         Ok(found)
     }
+
+    /// The target for a use of `name` at `site`.
+    fn pick(
+        &mut self,
+        db: &Connection,
+        name: &str,
+        site: &Site,
+        qual: Option<&str>,
+    ) -> rusqlite::Result<Option<(i64, f32, &'static str)>> {
+        let all = self.get(db, name)?;
+        if all.len() > MANY {
+            let local = db
+                .prepare_cached("SELECT id FROM symbols WHERE file = ? AND name = ? LIMIT 1")?
+                .query_row(params![site.file, name], |r| r.get(0))
+                .optional()?;
+            if let Some(id) = local {
+                return Ok(Some((id, 1.0, "same-file")));
+            }
+        }
+        Ok(pick(&all, site, qual))
+    }
 }
 
-fn resolve(db: &Connection, root: &Path, mut batch: Batch) -> anyhow::Result<()> {
-    let mut cache = Cache::default();
+/// References of one code file.
+struct Parsed {
+    file: i64,
+    path: String,
+    source: String,
+    refs: Vec<Reference>,
+}
 
-    // A name that is new to the project: unchanged files may use it, and their references were dropped.
+impl Parsed {
+    fn new(file: i64, path: &str, source: String, found: FileSymbols) -> Self {
+        let definitions: HashSet<usize> =
+            found.symbols.iter().map(|s| s.name_range.start).collect();
+        let mut refs = found.references;
+        refs.retain(|r| !definitions.contains(&r.name_range.start));
+        Self {
+            file,
+            path: path.to_owned(),
+            source,
+            refs,
+        }
+    }
+
+    fn read(root: &Path, file: i64, path: &str) -> Option<Self> {
+        let Kind::Code(lang) = kind_of(path)? else {
+            return None;
+        };
+        let source = read_text(&root.join(path))?;
+        let found = tas_syntax::extract(lang, &source);
+        Some(Self::new(file, path, source, found))
+    }
+}
+
+fn clear_refs(db: &Connection, file: i64) -> rusqlite::Result<()> {
+    db.prepare_cached("DELETE FROM refs WHERE file = ?")?
+        .execute([file])?;
+    db.prepare_cached("DELETE FROM imports WHERE file = ?")?
+        .execute([file])?;
+    Ok(())
+}
+
+/// After files changed: updates the stored references to the changed names, and returns the
+/// unchanged files that must be parsed again because a name is new to the project.
+fn fix_names(db: &Connection, batch: &Batch, cache: &mut Cache) -> anyhow::Result<HashSet<i64>> {
     let mut reparse = HashSet::new();
-    let files: i64 = db.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
-    let unchanged = files as usize > batch.changed.len();
-    for name in batch.added.difference(&batch.removed).filter(|_| unchanged) {
+    // A name that is new to the project: unchanged files may use it, and their references were dropped.
+    for name in batch.added.difference(&batch.removed) {
         if cache
             .get(db, name)?
             .iter()
@@ -542,31 +917,13 @@ fn resolve(db: &Connection, root: &Path, mut batch: Batch) -> anyhow::Result<()>
             .collect::<Result<_, _>>()?;
         reparse.extend(users.into_iter().filter(|f| !batch.changed.contains(f)));
     }
-    for file in reparse {
-        let path: String =
-            db.query_row("SELECT path FROM files WHERE id = ?", [file], |r| r.get(0))?;
-        let (Some(Kind::Code(lang)), Some(source)) = (kind_of(&path), read_text(&root.join(&path)))
-        else {
-            continue;
-        };
-        db.execute("DELETE FROM refs WHERE file = ?", [file])?;
-        db.execute("DELETE FROM imports WHERE file = ?", [file])?;
-        let found = tas_syntax::extract(lang, &source);
-        let definitions: HashSet<usize> =
-            found.symbols.iter().map(|s| s.name_range.start).collect();
-        let mut refs = found.references;
-        refs.retain(|r| !definitions.contains(&r.name_range.start));
-        batch.changed.insert(file);
-        batch.parsed.push(Parsed {
-            file,
-            path,
-            source,
-            refs,
-        });
-    }
 
     // Stored references of unchanged files whose target set changed.
     for name in batch.added.union(&batch.removed) {
+        // A very common name stays ambiguous, whatever this change does.
+        if cache.get(db, name)?.len() > MANY {
+            continue;
+        }
         let rows: Vec<(i64, i64, String, Option<String>)> = db
             .prepare_cached(
                 "SELECT r.rowid, r.file, f.path, r.qual FROM refs r JOIN files f ON f.id = r.file
@@ -581,7 +938,7 @@ fn resolve(db: &Connection, root: &Path, mut batch: Batch) -> anyhow::Result<()>
                 path: &path,
                 imports: &imports,
             };
-            match pick(&cache.get(db, name)?, &site, qual.as_deref()) {
+            match cache.pick(db, name, &site, qual.as_deref())? {
                 Some((target, confidence, by)) => db
                     .prepare_cached(
                         "UPDATE refs SET target_symbol = ?, confidence = ?, resolved_by = ?
@@ -594,40 +951,41 @@ fn resolve(db: &Connection, root: &Path, mut batch: Batch) -> anyhow::Result<()>
             };
         }
     }
+    Ok(reparse)
+}
 
-    for p in &batch.parsed {
-        let mut imports = HashSet::new();
-        for r in p.refs.iter().filter(|r| r.kind == RefKind::Import) {
-            imports.insert(r.name.clone());
-            imports.extend(qualifier(&p.source, r.name_range.start).map(str::to_owned));
-        }
-        for name in &imports {
-            db.prepare_cached("INSERT INTO imports VALUES(?, ?)")?
-                .execute(params![p.file, name])?;
-        }
-        let site = Site {
-            file: p.file,
-            path: &p.path,
-            imports: &imports,
+fn insert_refs(db: &Connection, cache: &mut Cache, p: &Parsed) -> anyhow::Result<()> {
+    let mut imports = HashSet::new();
+    for r in p.refs.iter().filter(|r| r.kind == RefKind::Import) {
+        imports.insert(r.name.clone());
+        imports.extend(qualifier(&p.source, r.name_range.start).map(str::to_owned));
+    }
+    for name in &imports {
+        db.prepare_cached("INSERT INTO imports VALUES(?, ?)")?
+            .execute(params![p.file, name])?;
+    }
+    let site = Site {
+        file: p.file,
+        path: &p.path,
+        imports: &imports,
+    };
+    for r in &p.refs {
+        let qual = qualifier(&p.source, r.name_range.start);
+        let Some((target, confidence, by)) = cache.pick(db, &r.name, &site, qual)? else {
+            continue;
         };
-        for r in &p.refs {
-            let qual = qualifier(&p.source, r.name_range.start);
-            let Some((target, confidence, by)) = pick(&cache.get(db, &r.name)?, &site, qual) else {
-                continue;
-            };
-            db.prepare_cached("INSERT INTO refs VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-                .execute(params![
-                    p.file,
-                    r.name,
-                    qual,
-                    r.name_range.start as i64,
-                    r.name_range.end as i64,
-                    r.line,
-                    target,
-                    confidence,
-                    by
-                ])?;
-        }
+        db.prepare_cached("INSERT INTO refs VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+            .execute(params![
+                p.file,
+                r.name,
+                qual,
+                r.name_range.start as i64,
+                r.name_range.end as i64,
+                r.line,
+                target,
+                confidence,
+                by
+            ])?;
     }
     Ok(())
 }

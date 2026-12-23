@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use tas_index::{Index, ScanReport, Source};
+use tas_index::{Index, IndexOptions, ScanReport, Source};
 use tempfile::TempDir;
 
 fn write(root: &Path, path: &str, content: &str) {
@@ -308,4 +308,171 @@ fn an_index_of_another_schema_version_is_rebuilt() {
     let mut index = tas_index::Index::open(dir.path(), &db).unwrap();
     assert!(index.files().unwrap().is_empty(), "old index dropped");
     assert_eq!(index.scan().unwrap().indexed, 1);
+}
+
+#[test]
+fn a_scan_in_batches_answers_with_partial_results() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.rs", "pub fn alpha() {\n    beta();\n}\n");
+    write(dir.path(), "b.rs", "pub fn beta() {\n    alpha();\n}\n");
+    write(dir.path(), "c.rs", "pub fn gamma() {}\n");
+    let mut index = Index::in_memory(dir.path()).unwrap();
+    index.set_options(IndexOptions {
+        batch_files: 1,
+        ..IndexOptions::default()
+    });
+    let mut scanner = index.scanner().unwrap();
+    assert!(!index.step(&mut scanner).unwrap());
+    // One file is in, searchable, and counts as half done: its references are open.
+    assert_eq!(index.totals().unwrap().0, 1);
+    assert_eq!(index.files().unwrap().len(), 1);
+    assert_eq!(scanner.done_files(), 0);
+    let mut done = 0;
+    while !index.step(&mut scanner).unwrap() {
+        assert!(scanner.done_files() >= done);
+        done = scanner.done_files();
+    }
+    assert_eq!(scanner.done_files(), 3);
+    assert_eq!(scanner.report, report(3, 0, 0));
+    assert_eq!(index.totals().unwrap(), (3, 7));
+    // References across batches are resolved, in both directions.
+    assert_eq!(index.usages("alpha").unwrap().len(), 1);
+    assert_eq!(index.usages("beta").unwrap().len(), 1);
+}
+
+#[test]
+fn an_interrupted_scan_resolves_its_references_later() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.rs", "fn main() {\n    later();\n}\n");
+    write(dir.path(), "b.rs", "pub fn later() {}\n");
+    let mut index = Index::in_memory(dir.path()).unwrap();
+    let mut scanner = index.scanner().unwrap();
+    // Stores the files; the references are still open when the scan is dropped.
+    assert!(!index.step(&mut scanner).unwrap());
+    assert!(index.usages("later").unwrap().is_empty());
+    drop(scanner);
+    assert_eq!(index.scan().unwrap(), report(0, 2, 0));
+    assert_eq!(index.usages("later").unwrap().len(), 1);
+}
+
+#[test]
+fn limits_and_binary_files_come_from_the_options() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "small.rs", "fn small() {}\n");
+    write(dir.path(), "big.rs", &"fn big() {}\n".repeat(100));
+    // A NUL in the first 8 KB, and one after it.
+    write(dir.path(), "bin.rs", "fn bin() {}\0");
+    write(dir.path(), "tail.rs", &format!("{}\0", "/".repeat(9000)));
+    write(dir.path(), "gen/g.rs", "fn g() {}\n");
+    let mut index = Index::in_memory(dir.path()).unwrap();
+    index.set_options(IndexOptions {
+        max_file_bytes: 10_000,
+        exclude: vec!["gen/".into()],
+        ..IndexOptions::default()
+    });
+    index.scan().unwrap();
+    assert_eq!(index.files().unwrap(), ["big.rs", "small.rs"]);
+    index.set_options(IndexOptions {
+        max_file_bytes: 100,
+        ..IndexOptions::default()
+    });
+    assert_eq!(index.scan().unwrap(), report(1, 1, 1));
+    assert_eq!(index.files().unwrap(), ["gen/g.rs", "small.rs"]);
+    assert!(index.find_symbols("big", 5).unwrap().is_empty());
+}
+
+#[test]
+fn a_large_index_finds_files_without_listing_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::in_memory(dir.path()).unwrap();
+    for n in 0..20_001 {
+        index.update_file(&format!("src/m{n:05}.rs"), "").unwrap();
+    }
+    index.update_file("lib/Needle.rs", "").unwrap();
+    let found = |q: &str| index.path_candidates(q, 100).unwrap();
+    assert_eq!(found("needle"), ["lib/Needle.rs"]);
+    assert_eq!(found("ne"), ["lib/Needle.rs"]);
+    assert_eq!(found("lib/nee"), ["lib/Needle.rs"]);
+    assert_eq!(found("lbndl"), ["lib/Needle.rs"]);
+    assert_eq!(found("").len(), 100);
+    assert!(found("qqq").is_empty());
+    assert_eq!(index.paths_under("lib").unwrap(), ["lib/Needle.rs"]);
+}
+
+#[test]
+fn remove_files_drops_many_files_in_one_call() {
+    let (_dir, mut index) = vault(NOTES);
+    let gone = ["a/dup.md", "b/dup.md", "not/indexed.md"].map(String::from);
+    index.remove_files(&gone).unwrap();
+    assert_eq!(
+        index.files().unwrap(),
+        ["Home.md", "Rust Notes.md", "sub/deep.md"]
+    );
+    assert_eq!(index.totals().unwrap().0, 3);
+    // Gone from the name lookups too.
+    assert_eq!(index.resolve_wiki("dup").unwrap(), None);
+    index.remove_files(&[]).unwrap();
+    assert_eq!(index.files().unwrap().len(), 3);
+}
+
+#[test]
+fn links_resolve_by_lookups_with_case_and_non_ascii_names() {
+    let (_dir, index) = vault(&[
+        ("Über Notes.md", "# Ü\n"),
+        ("x/Case.md", "case\n"),
+        ("a.b.md", "dots\n"),
+        (
+            "from.md",
+            "[[über notes]] [[ÜBER NOTES#h]] [[X/CASE]] [[a.b]] [[a]] [t](Über%20Notes.md)\n",
+        ),
+    ]);
+    let resolve = |t: &str| index.resolve_wiki(t).unwrap();
+    assert_eq!(resolve("über notes").as_deref(), Some("Über Notes.md"));
+    assert_eq!(resolve("X/CASE").as_deref(), Some("x/Case.md"));
+    assert_eq!(resolve("a.b").as_deref(), Some("a.b.md"));
+    assert_eq!(resolve("a"), None);
+    let back = index.backlinks("Über Notes.md").unwrap();
+    assert_eq!(back.len(), 3, "{back:?}");
+    assert!(back.iter().all(|l| l.path == "from.md"));
+    assert_eq!(index.backlinks("x/Case.md").unwrap().len(), 1);
+    assert_eq!(index.backlinks("a.b.md").unwrap().len(), 1);
+}
+
+#[test]
+fn symbol_search_sorts_a_bounded_set_and_keeps_the_exact_name() {
+    let mut code: String = (0..5001).map(|n| format!("fn a{n}() {{}}\n")).collect();
+    code.push_str("fn a() {}\nfn xqz() {}\n");
+    let (_dir, index) = vault(&[("lib.rs", &code)]);
+    let names = |q: &str, limit| -> Vec<String> {
+        let hits = index.find_symbols(q, limit).unwrap();
+        hits.into_iter().map(|s| s.name).collect()
+    };
+    // The exact name is found even when more prefix matches exist than are sorted.
+    assert_eq!(names("a", 1), ["a"]);
+    assert_eq!(names("a", 3).len(), 3);
+    // One letter never falls back to a subsequence pass over every symbol.
+    assert!(names("q", 5).is_empty());
+    assert_eq!(names("qz", 5), ["xqz"]);
+}
+
+#[test]
+fn rules_apply_ignore_files_above_the_root_as_the_walk_does() {
+    let outer = tempfile::tempdir().unwrap();
+    write(outer.path(), ".gitignore", "*.gen.rs\n");
+    let root = outer.path().join("inner");
+    write(&root, "a.gen.rs", "fn a() {}\n");
+    write(&root, "b.rs", "fn b() {}\n");
+    let mut rules = tas_index::Rules::new(&root, &[]);
+    assert!(rules.excluded("a.gen.rs", false));
+    assert!(!rules.excluded("b.rs", false));
+    let mut index = Index::in_memory(&root).unwrap();
+    index.scan().unwrap();
+    assert_eq!(index.files().unwrap(), ["b.rs"]);
+    // A repository at the root does not stop them in the walk either.
+    fs::create_dir(root.join(".git")).unwrap();
+    let mut rules = tas_index::Rules::new(&root, &[]);
+    assert!(rules.excluded("a.gen.rs", false));
+    let mut index = Index::in_memory(&root).unwrap();
+    index.scan().unwrap();
+    assert_eq!(index.files().unwrap(), ["b.rs"]);
 }

@@ -1,36 +1,248 @@
-//! Open files: one tab per file, each a gpui-component code editor with tree-sitter highlight.
+//! The open documents (one [`StackEntry`] per file) and the content of the Page.
 
 use crate::app::TasApp;
+use crate::big_page::BigPage;
+use crate::byte_view::ByteView;
 use crate::save::{self, DiskHash};
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement as _,
+    Pixels, Styled as _, Subscription, Window, px,
 };
-use gpui_component::input::{Editor, EditorState};
-use gpui_component::{ActiveTheme as _, h_flex};
+use gpui_component::RopeExt as _;
+use gpui_component::input::{Editor, EditorState, Position};
 use tas_workspace::{FileKind, Workspace};
 
-pub struct Tab {
+/// What the Page shows. The big-file engine (tas-buffer) plugs in as a second variant.
+pub enum PageContent {
+    Text(Entity<EditorState>),
+    /// The ByteView; its text is not available.
+    Bytes(Entity<ByteView>),
+    /// The big-file Page (tas-buffer); `text` gives only its first MB.
+    Big(Entity<BigPage>),
+}
+
+impl PageContent {
+    /// A copy of the whole text.
+    pub fn text(&self, cx: &App) -> String {
+        match self {
+            Self::Text(e) => e.read(cx).value().to_string(),
+            Self::Bytes(_) => String::new(),
+            Self::Big(v) => v.read(cx).head_text(),
+        }
+    }
+
+    /// Size in bytes, without copying.
+    pub fn len(&self, cx: &App) -> usize {
+        match self {
+            Self::Text(e) => e.read(cx).text().len(),
+            Self::Bytes(v) => v.read(cx).len() as usize,
+            Self::Big(v) => v.read(cx).len() as usize,
+        }
+    }
+
+    pub fn set_text(&self, text: String, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| e.set_value(text, window, cx)),
+            Self::Bytes(_) | Self::Big(_) => {}
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.focus_handle(cx).focus(window, cx),
+            Self::Bytes(v) => v.focus_handle(cx).focus(window, cx),
+            Self::Big(v) => v.focus_handle(cx).focus(window, cx),
+        }
+    }
+
+    /// 0-based line and column of the caret.
+    pub fn caret(&self, cx: &App) -> (u32, u32) {
+        match self {
+            Self::Text(e) => {
+                let pos = e.read(cx).cursor_position();
+                (pos.line, pos.character)
+            }
+            Self::Bytes(_) => (0, 0),
+            Self::Big(v) => v
+                .read(cx)
+                .caret_position()
+                .map_or((0, 0), |(line, _, col)| {
+                    (u32::try_from(line).unwrap_or(u32::MAX), col)
+                }),
+        }
+    }
+
+    /// Moves the caret to the start of the 0-based `line`.
+    pub fn go_to_line(&self, line: u32, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| {
+                e.set_cursor_position(Position::new(line, 0), window, cx)
+            }),
+            Self::Bytes(_) => {}
+            Self::Big(v) => v.update(cx, |v, cx| v.goto_line(line.into(), cx)),
+        }
+    }
+
+    /// The `:line:column` Jump, 0-based; a column past the end stops there.
+    pub fn go_to(&self, line: u32, column: u32, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| {
+                e.set_cursor_position(Position::new(line, column), window, cx)
+            }),
+            Self::Bytes(_) => {}
+            Self::Big(v) => v.update(cx, |v, cx| v.go_to(line.into(), column, cx)),
+        }
+    }
+
+    /// The `0x` Jump: the caret on byte `offset`, clamped to the text.
+    pub fn goto_offset(&self, offset: u64, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Text(e) => e.update(cx, |e, cx| {
+                let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+                let position = e.text().offset_to_position(offset.min(e.text().len()));
+                e.set_cursor_position(position, window, cx)
+            }),
+            Self::Bytes(v) => v.update(cx, |v, cx| v.goto_offset(offset, cx)),
+            Self::Big(v) => v.update(cx, |v, cx| v.goto_offset(offset, cx)),
+        }
+    }
+
+    /// Where the caret was last drawn, in the window; `None` when it is out of view.
+    pub fn caret_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        match self {
+            Self::Text(e) => {
+                let state = e.read(cx);
+                state.range_to_bounds(&(state.cursor()..state.cursor()))
+            }
+            Self::Bytes(_) => None,
+            Self::Big(v) => v.read(cx).caret_bounds(),
+        }
+    }
+
+    pub fn word_at_caret(&self, cx: &App) -> Option<String> {
+        match self {
+            Self::Text(e) => {
+                let state = e.read(cx);
+                word_at(&state.value(), state.cursor())
+            }
+            Self::Bytes(_) => None,
+            Self::Big(v) => v.read(cx).word_at_caret(),
+        }
+    }
+
+    /// The Page element; `locked` blocks typing.
+    pub fn element(&self, locked: bool) -> AnyElement {
+        match self {
+            Self::Text(e) => Editor::new(e)
+                .bordered(false)
+                .readonly(locked)
+                .h_full()
+                .line_height(px(crate::theme::PAGE_LINE_HEIGHT))
+                .into_any_element(),
+            Self::Bytes(v) => v.clone().into_any_element(),
+            // The big-file Page keeps its own lock (changed on disk).
+            Self::Big(v) => v.clone().into_any_element(),
+        }
+    }
+}
+
+/// The ModeChip: how the Page shows the document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModeChip {
+    #[default]
+    Text,
+    Bytes,
+    /// Notes render in place (Markdown and AsciiDoc only).
+    Live,
+}
+
+/// Line endings of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+    Mixed,
+}
+
+/// "UTF-8 · LF": the character set, the BOM and the line ending. Only UTF-8 files are
+/// editable; the big-file Page shows UTF-16 read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodingChip {
+    /// "UTF-8", or "UTF-16 LE" / "UTF-16 BE".
+    pub charset: &'static str,
+    pub bom: bool,
+    pub ending: LineEnding,
+}
+
+/// Bytes scanned for line endings; enough to say what a file uses.
+const SCAN: usize = 64 * 1024;
+
+impl EncodingChip {
+    pub fn detect(text: &str) -> Self {
+        let head = &text.as_bytes()[..text.len().min(SCAN)];
+        let (mut lf, mut crlf) = (false, false);
+        let mut previous = 0;
+        for &byte in head {
+            if byte == b'\n' {
+                if previous == b'\r' {
+                    crlf = true;
+                } else {
+                    lf = true;
+                }
+            }
+            previous = byte;
+        }
+        let ending = match (lf, crlf) {
+            (true, true) => LineEnding::Mixed,
+            (false, true) => LineEnding::CrLf,
+            _ => LineEnding::Lf,
+        };
+        Self {
+            charset: "UTF-8",
+            bom: text.starts_with('\u{feff}'),
+            ending,
+        }
+    }
+
+    pub fn label(self) -> String {
+        let bom = if self.bom { " BOM" } else { "" };
+        let ending = match self.ending {
+            LineEnding::Lf => "LF",
+            LineEnding::CrLf => "CRLF",
+            LineEnding::Mixed => "Mixed",
+        };
+        format!("{}{bom} · {ending}", self.charset)
+    }
+}
+
+/// One document of the Stack.
+pub struct StackEntry {
     /// Path relative to the root.
     pub path: String,
     pub kind: FileKind,
-    pub editor: Entity<EditorState>,
+    pub page: PageContent,
+    pub mode: ModeChip,
+    pub encoding: EncodingChip,
     pub dirty: bool,
-    /// Counts edits, so a save that finishes after a newer edit keeps the tab dirty.
+    /// Counts edits, so a save that finishes after a newer edit keeps the document dirty.
     pub version: u64,
     pub disk_hash: DiskHash,
-    /// The file on disk differs from `disk_hash` while the tab has unsaved edits.
-    pub changed_on_disk: bool,
+    /// The text Page, kept while the document shows in Bytes.
+    pub text_page: Option<PageContent>,
+    /// The text is not the file (lossy decoding): no typing.
+    pub read_only: bool,
+    /// Follows the ByteView.
+    pub bytes_subscription: Option<Subscription>,
     _subscription: Subscription,
 }
 
-impl Tab {
+impl StackEntry {
     pub fn new(path: String, text: &str, window: &mut Window, cx: &mut Context<TasApp>) -> Self {
         let kind = Workspace::file_kind(&path);
         let prose = kind.doc_format.is_some();
         let language = kind.language.clone();
         let disk_hash = DiskHash::new(save::hash(text).into());
+        let encoding = EncodingChip::detect(text);
         let text = text.to_owned();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -46,76 +258,67 @@ impl Tab {
         Self {
             path,
             kind,
-            editor,
+            page: PageContent::Text(editor),
+            mode: ModeChip::Text,
+            encoding,
             dirty: false,
             version: 0,
             disk_hash,
-            changed_on_disk: false,
+            text_page: None,
+            read_only: false,
+            bytes_subscription: None,
             _subscription: subscription,
         }
     }
 
-    pub fn title(&self) -> &str {
+    /// A document that opens straight in Bytes (a binary file).
+    pub fn bytes(path: String, view: Entity<ByteView>, subscription: Subscription) -> Self {
+        Self {
+            kind: Workspace::file_kind(&path),
+            path,
+            page: PageContent::Bytes(view),
+            mode: ModeChip::Bytes,
+            encoding: EncodingChip {
+                charset: "UTF-8",
+                bom: false,
+                ending: LineEnding::Lf,
+            },
+            dirty: false,
+            version: 0,
+            disk_hash: DiskHash::new(save::hash("").into()),
+            text_page: None,
+            read_only: false,
+            bytes_subscription: Some(subscription),
+            _subscription: Subscription::new(|| {}),
+        }
+    }
+
+    /// A document in the big-file Page.
+    pub fn big(
+        path: String,
+        view: Entity<BigPage>,
+        encoding: EncodingChip,
+        subscription: Subscription,
+    ) -> Self {
+        Self {
+            kind: Workspace::file_kind(&path),
+            path,
+            page: PageContent::Big(view),
+            mode: ModeChip::Text,
+            encoding,
+            dirty: false,
+            version: 0,
+            disk_hash: DiskHash::new(save::hash("").into()),
+            text_page: None,
+            read_only: false,
+            bytes_subscription: None,
+            _subscription: subscription,
+        }
+    }
+
+    pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
-}
-
-pub fn render_editor(tab: &Tab) -> impl IntoElement {
-    Editor::new(&tab.editor).bordered(false).h_full()
-}
-
-pub fn render_tab_bar(app: &TasApp, cx: &mut Context<TasApp>) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .id("tabs")
-        .h(px(32.))
-        .flex_none()
-        .overflow_x_scroll()
-        .bg(theme.tab_bar)
-        .border_b_1()
-        .border_color(theme.border)
-        .children(app.tabs.iter().enumerate().map(|(ix, tab)| {
-            let active = app.active == Some(ix);
-            h_flex()
-                .id(("tab", ix))
-                .h_full()
-                .px_3()
-                .gap_2()
-                .text_sm()
-                .border_r_1()
-                .border_color(theme.border)
-                .when(active, |this| {
-                    this.bg(theme.tab_active)
-                        .text_color(theme.tab_active_foreground)
-                })
-                .when(!active, |this| this.text_color(theme.tab_foreground))
-                .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
-                .when(tab.changed_on_disk, |this| {
-                    this.child(div().text_color(theme.warning).child("⚠ changed on disk"))
-                })
-                .child(tab.title().to_owned())
-                .child(
-                    div()
-                        .id(("close", ix))
-                        .w(px(14.))
-                        .text_color(theme.muted_foreground)
-                        .hover(|s| s.text_color(theme.foreground))
-                        .child(if tab.dirty { "●" } else { "×" })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(ix, window, cx)
-                        })),
-                )
-        }))
-}
-
-/// The tab to show after closing tab `closed`, with `remaining` tabs left.
-pub fn next_active(active: Option<usize>, closed: usize, remaining: usize) -> Option<usize> {
-    if remaining == 0 {
-        return None;
-    }
-    let active = active.unwrap_or(0);
-    Some(if active > closed { active - 1 } else { active }.min(remaining - 1))
 }
 
 /// The identifier (`[A-Za-z0-9_]`, not starting with a digit) at byte `offset`, if any.
@@ -155,11 +358,15 @@ mod tests {
     }
 
     #[test]
-    fn active_tab_after_close() {
-        assert_eq!(next_active(Some(0), 0, 0), None);
-        assert_eq!(next_active(Some(2), 2, 2), Some(1));
-        assert_eq!(next_active(Some(2), 0, 2), Some(1));
-        assert_eq!(next_active(Some(0), 1, 2), Some(0));
-        assert_eq!(next_active(Some(1), 1, 3), Some(1));
+    fn encoding_and_line_endings() {
+        let label = |text| EncodingChip::detect(text).label();
+        assert_eq!(label(""), "UTF-8 · LF");
+        assert_eq!(label("a\nb\n"), "UTF-8 · LF");
+        assert_eq!(label("a\r\nb\r\n"), "UTF-8 · CRLF");
+        assert_eq!(label("a\r\nb\n"), "UTF-8 · Mixed");
+        assert_eq!(label("\u{feff}a\r\n"), "UTF-8 BOM · CRLF");
+        // Only the head is scanned.
+        let long = format!("{}\r\n", "a\n".repeat(SCAN));
+        assert_eq!(EncodingChip::detect(&long).ending, LineEnding::Lf);
     }
 }
